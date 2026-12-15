@@ -16,6 +16,12 @@ Then open Claude Code at the root of the repository and run `/vuln-hunt:scan`.
 
 **Use it only on code you are authorized to test.**
 
+![Claude Code asks three questions, displays the dynamic workflow plan for approval, shows progress by phase and returns a sample report with one coverage gap.](demos/scan-to-report.gif)
+
+In this illustrated interactive session, Claude Code shows the plan before the dynamic workflow starts.
+The review runs in the background. The sample report shows zero verified findings and one gap in coverage.
+[Read the demo walkthrough](demos/README.md).
+
 ## Why it exists
 
 Asking a model to "find the vulnerabilities in this repository" gives an answer that is hard to trust in two
