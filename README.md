@@ -7,13 +7,6 @@ test. It splits a Git repository into fixed pieces of work, sends read-only rese
 and reports only the findings that independent verifiers confirm with citations, together with a record of what
 was and was not covered.
 
-```text
-/plugin marketplace add developingchet/vuln-hunt
-/plugin install vuln-hunt@vuln-hunt
-```
-
-Then open Claude Code at the root of the repository and run `/vuln-hunt:scan`.
-
 **Use it only on code you are authorized to test.**
 
 ![Claude Code asks three questions, displays the dynamic workflow plan for approval, shows progress by phase and returns a sample report with one coverage gap.](demos/scan-to-report.gif)
@@ -21,6 +14,24 @@ Then open Claude Code at the root of the repository and run `/vuln-hunt:scan`.
 In this illustrated interactive session, Claude Code shows the plan before the dynamic workflow starts.
 The review runs in the background. The sample report shows zero verified findings and one gap in coverage.
 [Read the demo walkthrough](demos/README.md).
+
+## Quick start
+
+Choose the [marketplace installation](#install) for automatic file management or the
+[manual Windows installer](#manual-install) for a local copy with its own recovery inventory.
+Use one method at a time. If the workflow is missing, check [requirements](#requirements),
+reload the plugin and check for an older manual copy. An interrupted review leaves coverage
+unknown for unfinished work. Check the coverage section before relying on a report.
+
+## Release compatibility
+
+| Environment | Evidence and scope |
+| --- | --- |
+| Claude Code 2.1.305+ | Documented minimum with dynamic workflows enabled |
+| Claude Code 2.1.325 | Pinned plugin validation in CI |
+| Claude Code 2.1.348 | Strict validation and isolated local marketplace install, upgrade and uninstall on Windows |
+| Windows | PowerShell installer, file preservation and recovery tests |
+| Linux | Ubuntu CI for package tests. The manual installer is Windows only. |
 
 ## Why it exists
 
@@ -92,7 +103,7 @@ flowchart TD
 ### Requirements
 
 - Claude Code 2.1.305 or later with dynamic workflows turned on: the **Dynamic workflows** row in `/config`
-  ([Workflows](https://code.claude.com/docs/en/workflows)). The plugin is tested with 2.1.325.
+  ([Workflows](https://code.claude.com/docs/en/workflows)). CI validates the plugin on 2.1.325. See the compatibility table above for newer packaging checks.
 - Git, and a Git checkout of the code to scan.
 - Node.js on `PATH`, installed outside the repository being scanned.
 - A strong model chosen with `/model`; the research and verification stages use it.
@@ -113,11 +124,7 @@ claude plugin marketplace add developingchet/vuln-hunt
 claude plugin install vuln-hunt@vuln-hunt
 ```
 
-`/plugin install vuln-hunt --marketplace developingchet/vuln-hunt` does both steps in one command in Claude
-Code 2.1.275 or later; from a shell, `claude plugin install vuln-hunt --marketplace developingchet/vuln-hunt`
-needs 2.1.292 or later. After a shell install, run `/reload-plugins` in a session that was already open. See
-[Tell users how to install](https://code.claude.com/docs/en/plugins/publish#tell-users-how-to-install) and
-[Install and manage plugins](https://code.claude.com/docs/en/plugins/install#add-a-marketplace-and-install-in-one-command).
+After a shell install, run `/reload-plugins` in sessions that were already open.
 
 The install follows the default branch, and `claude plugin update` brings a new copy once a release raises
 `version` in `plugin.json`. Auto-update is off for this marketplace by default; to receive releases without running
@@ -773,6 +780,17 @@ On Windows, without the plugin system, from a clone of this repository:
 .\Install-VulnHunt.ps1
 ```
 
+Preview changes with `-DryRun`, including `-Rollback -DryRun` and `-Uninstall -DryRun`.
+Use `-Status` to compare the installed inventory with this package. A missing or changed file
+returns a failing exit code. `-Rollback` undoes the latest managed installation if its files
+are unchanged. `-Uninstall` restores pre-existing files and leaves subsequent user edits alone.
+The installer validates the files in memory before replacing anything, keeps recovery copies in
+`~/.claude/vuln-hunt/backups/` and attempts to undo failed writes. Keep that directory private.
+If the process stops abruptly, stop any other installer and use the same package with
+`-DryRun -Rollback` to preview recovery. Run `-Rollback` to undo the partial changes.
+Recovery refuses to overwrite files edited since the interruption.
+Older installs without an inventory count as pre-existing files on the first managed install.
+
 It copies the workflow to `~/.claude/workflows/vuln-hunt.js` (run as `/vuln-hunt`), the scripts to
 `~/.claude/vuln-hunt/` and the workers to `~/.claude/agents/`, backing up anything it replaces. Run `/reload-skills`
 afterwards ([edit a saved script](https://code.claude.com/docs/en/workflows#edit-a-saved-script)). A project
@@ -782,6 +800,9 @@ afterwards ([edit a saved script](https://code.claude.com/docs/en/workflows#edit
 environment and those name clashes.
 
 ## Development
+
+After staging any new files, run `node .github/scripts/checksums.mjs --write` to regenerate
+the release inventory. CI compares regenerated bytes with the committed file on both platforms.
 
 ```bash
 node tests/run.js

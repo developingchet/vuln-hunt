@@ -190,7 +190,7 @@ function docTests(){
   check('options-skill-prints-the-list',opts.includes('"${CLAUDE_PLUGIN_ROOT}/vuln-hunt-options.js" --list')&&opts.includes('  - Bash(node "${CLAUDE_PLUGIN_ROOT}/vuln-hunt-options.js" --list)')&&/^name: options$/m.test(opts));
   check('scan-skill-runs-its-commands-with-bash',/Bash tool/.test(scan)&&/claude -p/.test(scan));
   const installer=fs.readFileSync(path.join(root,'Install-VulnHunt.ps1'),'utf8');
-  check('installer-ships-the-options-module',/Join-Path \$PSScriptRoot 'vuln-hunt-options\.js'/.test(installer)&&/Copy-Item -LiteralPath \$optionsSrc/.test(installer));
+  check('installer-ships-the-options-module',/Join-Path \$PSScriptRoot 'vuln-hunt-options\.js'/.test(installer)&&/foreach \(\$file in @\([^)]*\$optionsSrc\)\)/.test(installer)&&installer.includes('$payload["vuln-hunt/$([IO.Path]::GetFileName($file))"] = [IO.File]::ReadAllBytes($file)'));
 }
 
 async function optionsTests(){schemaTests();await agreementTests();resolveTests();cliTests();docTests()}

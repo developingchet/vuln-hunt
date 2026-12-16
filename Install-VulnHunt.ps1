@@ -1,5 +1,11 @@
-[CmdletBinding()]
-param()
+[CmdletBinding(DefaultParameterSetName='Install')]
+param(
+  [switch]$DryRun,
+  [Parameter(ParameterSetName='Status',Mandatory)][switch]$Status,
+  [Parameter(ParameterSetName='Rollback',Mandatory)][switch]$Rollback,
+  [Parameter(ParameterSetName='Uninstall',Mandatory)][switch]$Uninstall,
+  [Parameter(ParameterSetName='Install')][switch]$Install
+)
 $ErrorActionPreference='Stop'
 # Executables are resolved before Git can name the top level, so every ancestor holding a .git entry bounds repository-controlled content, as does the main checkout named by a linked worktree's .git file.
 function Get-LinkedMainRoot([string]$GitFile){
@@ -36,6 +42,7 @@ $agentsSrc=Join-Path $PSScriptRoot 'vuln-hunt-agents.json'
 $launchSrc=Join-Path $PSScriptRoot 'vuln-hunt-launch.js'
 $optionsSrc=Join-Path $PSScriptRoot 'vuln-hunt-options.js'
 foreach($p in @($workflowSrc,$attestSrc,$wrapperSrc,$prereqSrc,$postflightSrc,$agentsSrc,$launchSrc,$optionsSrc)){if(-not(Test-Path -LiteralPath $p)){throw "Missing package file: $p"}}
+if (!$Status -and !$Rollback -and !$Uninstall -and !$DryRun) {
 $nodeCmd=Get-TrustedApplication 'node'
 if(-not $nodeCmd){throw 'Node.js was not found on PATH. Strict provenance requires the bundled Node attestation helper.'}
 try{
@@ -64,35 +71,214 @@ if($claudeCmd){
     }
   }catch{Write-Warning "Could not verify Claude Code version: $($_.Exception.Message)"}
 }else{Write-Warning 'Claude Code CLI was not found on PATH; install/update it before running the workflow.'}
+}
 $claude=Join-Path $HOME '.claude'
 $workflowDir=Join-Path $claude 'workflows'
 $workflowDst=Join-Path $workflowDir 'vuln-hunt.js'
 $toolDir=Join-Path $claude 'vuln-hunt'
 $nonce=(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+([guid]::NewGuid().ToString('N').Substring(0,8))
-New-Item -ItemType Directory -Force $workflowDir,$toolDir|Out-Null
-if(Test-Path -LiteralPath $workflowDst){$backup="$workflowDst.$nonce.bak";Copy-Item -LiteralPath $workflowDst -Destination $backup -Force;Write-Host "Backed up existing workflow to: $backup"}
-Copy-Item -LiteralPath $workflowSrc -Destination $workflowDst -Force
-Copy-Item -LiteralPath $attestSrc -Destination (Join-Path $toolDir 'vuln-hunt-attest.js') -Force
-Copy-Item -LiteralPath $wrapperSrc -Destination (Join-Path $toolDir 'Get-VulnHuntAttestation.ps1') -Force
-Copy-Item -LiteralPath $prereqSrc -Destination (Join-Path $toolDir 'Test-VulnHuntPrereqs.ps1') -Force
-Copy-Item -LiteralPath $postflightSrc -Destination (Join-Path $toolDir 'Compare-VulnHuntPostflight.ps1') -Force
-Copy-Item -LiteralPath $agentsSrc -Destination (Join-Path $toolDir 'vuln-hunt-agents.json') -Force
-Copy-Item -LiteralPath $launchSrc -Destination (Join-Path $toolDir 'vuln-hunt-launch.js') -Force
-Copy-Item -LiteralPath $optionsSrc -Destination (Join-Path $toolDir 'vuln-hunt-options.js') -Force
-# User-level copies of the worker agents let /vuln-hunt run in an ordinary session; vuln-hunt-launch.js passes the same definitions with --agents instead.
-$agentDir=Join-Path $claude 'agents'
-New-Item -ItemType Directory -Force $agentDir|Out-Null
-$defs=[IO.File]::ReadAllText($agentsSrc)|ConvertFrom-Json
-foreach($p in $defs.PSObject.Properties){
-  $d=$p.Value
-  # A YAML double-quoted scalar treats backslash as an escape and ends at a quote.
-  $description=([string]$d.description).Replace('\','\\').Replace('"','\"')
-  $text=(@('---',"name: $($p.Name)","description: `"$description`"","tools: $(@($d.tools) -join ', ')","model: $($d.model)","omitClaudeMd: $(([string]$d.omitClaudeMd).ToLowerInvariant())",'---','',$d.prompt,'') -join "`n")
-  $dst=Join-Path $agentDir "$($p.Name).md"
-  if((Test-Path -LiteralPath $dst) -and [IO.File]::ReadAllText($dst) -ne $text){Copy-Item -LiteralPath $dst -Destination "$dst.$nonce.bak" -Force;Write-Host "Backed up existing agent to: $dst.$nonce.bak"}
-  [IO.File]::WriteAllText($dst,$text,[Text.UTF8Encoding]::new($false))
-  Write-Host "Installed worker agent: $dst"
+$utf8 = [Text.UTF8Encoding]::new($false)
+$payload = [ordered]@{}
+$payload['workflows/vuln-hunt.js'] = [IO.File]::ReadAllBytes($workflowSrc)
+foreach ($file in @($attestSrc,$wrapperSrc,$prereqSrc,$postflightSrc,$agentsSrc,$launchSrc,$optionsSrc)) {
+  $payload["vuln-hunt/$([IO.Path]::GetFileName($file))"] = [IO.File]::ReadAllBytes($file)
 }
+# Finish parsing and rendering every agent before changing an installed file.
+$defs = [IO.File]::ReadAllText($agentsSrc) | ConvertFrom-Json
+$names = @('vuln-hunt-researcher','vuln-hunt-mechanic','vuln-hunt-reporter')
+if (@($defs.PSObject.Properties).Count -ne $names.Count) { throw 'Unexpected worker inventory' }
+foreach ($p in $defs.PSObject.Properties) {
+  if ($names -cnotcontains $p.Name -or !$p.Value.prompt -or !$p.Value.tools) { throw 'Invalid worker definition' }
+  $d = $p.Value
+  $description = ([string]$d.description).Replace('\','\\').Replace('"','\"')
+  $text = (@('---',"name: $($p.Name)","description: `"$description`"","tools: $(@($d.tools) -join ', ')","model: $($d.model)","omitClaudeMd: $(([string]$d.omitClaudeMd).ToLowerInvariant())",'---','',$d.prompt,'') -join "`n")
+  $payload["agents/$($p.Name).md"] = $utf8.GetBytes($text)
+}
+
+function Get-ByteDigest([byte[]]$Bytes) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-','') }
+  finally { $sha.Dispose() }
+}
+function Assert-PlainPath([string]$Path) {
+  for ($item = $Path; $item -and $item -ne $HOME; $item = [IO.Path]::GetDirectoryName($item)) {
+    $existing = Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked installation path refused: $item" }
+  }
+}
+function Get-CurrentDigest([string]$Path) {
+  Assert-PlainPath $Path
+  if ([IO.Directory]::Exists($Path)) { throw "Expected a file at $Path" }
+  if ([IO.File]::Exists($Path)) { return Get-ByteDigest ([IO.File]::ReadAllBytes($Path)) }
+  return $null
+}
+function Write-InstalledFile([string]$Path, $Bytes) {
+  Assert-PlainPath $Path
+  if ($null -eq $Bytes) { [IO.File]::Delete($Path); return }
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+  $tmpFile = "$Path.$nonce.tmp"
+  try {
+    [IO.File]::WriteAllBytes($tmpFile,$Bytes)
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmpFile,$Path,[NullString]::Value) }
+    else { [IO.File]::Move($tmpFile,$Path) }
+  } finally { if ([IO.File]::Exists($tmpFile)) { [IO.File]::Delete($tmpFile) } }
+}
+$state = Join-Path $toolDir 'installation.json'
+$stateHash = Get-CurrentDigest $state
+$inventory = if ($stateHash) { [IO.File]::ReadAllText($state) | ConvertFrom-Json }
+if ($stateHash -and (!$inventory -or $inventory.format -ne 1)) { throw 'Invalid installation inventory' }
+$archive = Join-Path $toolDir 'backups'
+function Read-Backup([string]$Id, [string]$Relative, [string]$Digest) {
+  if ($Id -cnotmatch '^\d{8}-\d{6}-\d{3}-[a-f0-9]{8}$') { throw 'Invalid backup id' }
+  $path = Join-Path (Join-Path $archive $Id) $Relative
+  if ((Get-CurrentDigest $path) -ne $Digest -or !$Digest) { throw "Missing or changed backup: $Relative" }
+  return ,([IO.File]::ReadAllBytes($path))
+}
+# A hard exit bypasses catch. Keep the rollback plan until the inventory is committed.
+$pending = Join-Path $toolDir 'pending-installation.json'
+if (Get-CurrentDigest $pending) {
+  if (!$Rollback) { throw 'Interrupted installation. Stop other installers, then use -Rollback with the same package.' }
+  $plan = [IO.File]::ReadAllText($pending) | ConvertFrom-Json
+  if ($plan.format -ne 1 -or !$plan.changes -or $plan.id -cnotmatch '^\d{8}-\d{6}-\d{3}-[a-f0-9]{8}$') {
+    throw 'Invalid recovery inventory'
+  }
+  $restoreList = @()
+  $seen = @{}
+  foreach ($entry in $plan.changes) {
+    $rel = [string]$entry.relative
+    if ($seen.ContainsKey($rel) -or ($rel -cne 'installation.json' -and @($payload.Keys) -cnotcontains $rel)) {
+      throw "Invalid recovery entry: $rel"
+    }
+    $seen[$rel] = $true
+    $dst = if ($rel -ceq 'installation.json') { $state } else { Join-Path $claude $rel }
+    $current = Get-CurrentDigest $dst
+    if ([string]$current -ceq [string]$entry.before) { continue }
+    if ([string]$current -cne [string]$entry.after) { throw "Recovery refused for edited file: $dst" }
+    $bytes = $null
+    if ($entry.before) { $bytes = Read-Backup $plan.id $rel $entry.before }
+    $restoreList += [pscustomobject]@{ path=$dst; current=$current; bytes=$bytes }
+    Write-Host "Undo interrupted change  $dst"
+  }
+  if ($DryRun) { return }
+  foreach ($entry in $restoreList) {
+    if ((Get-CurrentDigest $entry.path) -ne $entry.current) { throw "Changed during recovery: $($entry.path)" }
+    Write-InstalledFile $entry.path $entry.bytes
+  }
+  [IO.File]::Delete($pending)
+  Write-Host 'Recovered the interrupted installation. Backups retained.'
+  return
+}
+if (($Status -or $Uninstall -or $Rollback) -and !$inventory) { throw 'No managed installation found' }
+$manifest = Join-Path $PSScriptRoot '.claude-plugin/plugin.json'
+$version = if (Test-Path -LiteralPath $manifest) { ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json).version } else { 'local' }
+if ($inventory) { Write-Host "Installed version $($inventory.version), package $version" }
+$records = @()
+$changes = @()
+$issues = 0
+foreach ($rel in $payload.Keys) {
+  $dst = Join-Path $claude $rel
+  $before = Get-CurrentDigest $dst
+  $expected = Get-ByteDigest $payload[$rel]
+  $old = @($inventory.files | Where-Object { $_.path -ceq $rel })
+  if ($inventory -and $old.Count -ne 1) { throw "Invalid inventory entry for $rel" }
+  $prior = $old | Select-Object -First 1
+  if ($Status) {
+    $health = if (!$before) { 'missing' } elseif ($before -ne $prior.hash) { 'modified' } elseif ($before -ne $expected) { 'different package' } else { 'ok' }
+    if ($health -ne 'ok') { $issues++ }
+    Write-Host "$health  $dst"
+    continue
+  }
+  $bytes = $payload[$rel]
+  $original = $prior.original
+  $originalId = $prior.originalId
+  if ($Rollback -or $Uninstall) {
+    if ($before -ne $prior.hash) {
+      if ($Rollback) { throw "Rollback refused for changed file: $dst" }
+      Write-Warning "Preserved changed or missing file: $dst"
+      continue
+    }
+    if ($Uninstall -and $originalId -eq 'keep') { continue }
+    if ($Rollback) {
+      if ($prior.previous -eq $before) { continue }
+      $original = $prior.previous
+      $originalId = $inventory.id
+    }
+    $bytes = $null
+    if ($original) { $bytes = Read-Backup $originalId $rel $original }
+  } elseif (!$prior -or $before -ne $prior.hash) {
+    # Preserve pre-existing and locally edited bytes, including case-only changes.
+    $original = $before
+    $originalId = $nonce
+    if ($before -and $before -eq $expected) { $originalId = 'keep' }
+  }
+  if ($originalId -eq 'keep' -and $expected -ne $before) { $originalId = $nonce }
+  $records += [ordered]@{ path=$rel; hash=$expected; previous=[string]$before; original=[string]$original; originalId=$originalId }
+  if ($null -ne $bytes -and $before -eq (Get-ByteDigest $bytes)) { continue }
+  $changes += [pscustomobject]@{ path=$dst; relative=$rel; before=$before; bytes=$bytes }
+}
+if ($Status) { if ($issues) { throw "$issues installation differences" }; return }
+if (!$changes.Count -and $inventory -and !$Uninstall -and !$Rollback -and $inventory.version -eq $version) { Write-Host 'Already current'; return }
+$newState = $null
+if ($Rollback -and $inventory.previousState) {
+  $newState = Read-Backup $inventory.id 'installation.json' $inventory.previousState
+} elseif (!$Rollback -and !$Uninstall) {
+  $newState = $utf8.GetBytes(([ordered]@{ format=1; version=$version; id=$nonce; previousState=[string]$stateHash; files=$records } | ConvertTo-Json -Depth 5))
+}
+$changes += [pscustomobject]@{ path=$state; relative='installation.json'; before=$stateHash; bytes=$newState }
+foreach ($change in $changes) {
+  $action = if ($null -eq $change.bytes) { 'Remove' } elseif ($change.before) { 'Back up and replace' } else { 'Create' }
+  Write-Host "$action  $($change.path)"
+}
+if ($DryRun) { return }
+$backupDir = Join-Path $archive $nonce
+Assert-PlainPath $backupDir
+[void][IO.Directory]::CreateDirectory($backupDir)
+Write-Host "Recovery directory: $backupDir"
+foreach ($change in $changes) {
+  if ($change.before) {
+    $copy = Join-Path $backupDir $change.relative
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
+    [IO.File]::Copy($change.path,$copy)
+    if ((Get-CurrentDigest $copy) -ne $change.before) { throw "Changed during backup: $copy" }
+  }
+}
+$entries = foreach ($change in $changes) {
+  $after = if ($null -ne $change.bytes) { Get-ByteDigest $change.bytes }
+  [ordered]@{ relative=$change.relative; before=[string]$change.before; after=[string]$after }
+}
+$plan = [ordered]@{ format=1; id=$nonce; changes=@($entries) } | ConvertTo-Json -Depth 5
+$planFile = Join-Path $backupDir 'recovery.json'
+[IO.File]::WriteAllText($planFile, $plan, $utf8)
+# Move without overwrite so a competing writer cannot replace an existing plan.
+[IO.File]::Move($planFile, $pending)
+$applied = @()
+try {
+  foreach ($change in $changes) {
+    if ((Get-CurrentDigest $change.path) -ne $change.before) { throw "Changed during install: $($change.path)" }
+    Write-InstalledFile $change.path $change.bytes
+    $applied += $change
+  }
+  [IO.File]::Delete($pending)
+} catch {
+  $recovered = $true
+  $failure = $_
+  [array]::Reverse($applied)
+  foreach ($change in $applied) {
+    try {
+      $written = if ($null -ne $change.bytes) { Get-ByteDigest $change.bytes }
+      if ((Get-CurrentDigest $change.path) -ne $written) { throw 'File changed during recovery' }
+      $restore = $null
+      if ($change.before) { $restore = Read-Backup $nonce $change.relative $change.before }
+      Write-InstalledFile $change.path $restore
+    } catch {
+      $recovered = $false
+      Write-Warning "Manual recovery needed for $($change.path) from $backupDir. $_"
+    }
+  }
+  if ($recovered) { [IO.File]::Delete($pending) }
+  throw $failure
+}
+if ($Uninstall -or $Rollback) { Write-Host 'Finished. Backups and user edits have been retained.'; return }
 foreach($rel in @('.claude\workflows\vuln-hunt.js','.claude\commands\vuln-hunt.md','.claude\skills\vuln-hunt')){$projectCollision=Join-Path (Get-Location).ProviderPath $rel;if(Test-Path -LiteralPath $projectCollision){Write-Warning "Project-local /vuln-hunt command collision detected: $projectCollision. Rename/remove it before using the personal workflow."}}
 Write-Host "Installed vuln-hunt workflow: $workflowDst"
 Write-Host "Installed attestation helper: $toolDir"

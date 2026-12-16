@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 - 2026-12-15
+
+- The manual Windows installer previews changes, verifies installed files, backs up replaced files,
+  and supports rollback after abrupt process exits and safe uninstall. Modified files are preserved on uninstall.
+
 ## 0.1.1 - 2026-11-20
 
 - `/vuln-hunt:scan` takes presets and plain option arguments as well as JSON: `quick`, `standard` or `deep`,

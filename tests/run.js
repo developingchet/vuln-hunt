@@ -455,8 +455,47 @@ async function workflowTests(){
  d=repo();try{const launch=env=>JSON.parse(sh(node,[path.join(root,'vuln-hunt-launch.js'),'--dry-run','-p','x'],{cwd:d,env}).stdout).env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS;const base={...process.env};delete base.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS;if(launch(base)!=='0'||launch({...base,CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:'900000'})!=='900000')throw new Error('headless wait ceiling');ok('launcher-waits-for-headless-workflows')}catch(e){if(/no claude executable found/.test(e.message))console.log('launcher-waits-for-headless-workflows: SKIP');else throw e}finally{rm(d)}
  const ps=process.platform==='win32'?spawnSync('powershell.exe',['-NoProfile','-Command','exit 0']).status===0:false;
  if(ps){d=repo();try{fs.writeFileSync(path.join(d,'a'),'x');git(d,'add','a');for(const p of ['Docs/a.md','docs/b.md']){const oid=sh('git',['hash-object','-w','--stdin'],{cwd:d,input:p}).stdout.trim();git(d,'update-index','--add','--cacheinfo',`100644,${oid},${p}`)}git(d,'commit','-qm','case-roots');const bf=path.join(os.tmpdir(),`vh-case-${process.pid}-${Date.now()}.json`);fs.writeFileSync(bf,sh(node,[helper],{cwd:d}).stdout);const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'Compare-VulnHuntPostflight.ps1'),'-BeforeFile',bf],{cwd:d,allow:[0,1]});fs.rmSync(bf,{force:true});if(r.status!==0||!/matches the pre-run attestation/.test(r.stdout))throw new Error(`case-only root keys broke postflight: ${r.stdout}${r.stderr}`);ok('postflight-wrapper-case-only-root-keys')}finally{rm(d)}}else console.log('postflight-wrapper-case-only-root-keys: SKIP')
- if(ps){const home=fs.mkdtempSync(path.join(os.tmpdir(),'vh-home-'));try{const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'Install-VulnHunt.ps1')],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow:[0,1]});const md=path.join(home,'.claude','agents','vuln-hunt-researcher.md'),text=fs.existsSync(md)?fs.readFileSync(md,'utf8'):'';if(r.status!==0||!/^---\nname: vuln-hunt-researcher\n[\s\S]*\ntools: Read, Glob, Grep\n[\s\S]*\nomitClaudeMd: true\n---\n/.test(text)||!fs.existsSync(path.join(home,'.claude','vuln-hunt','vuln-hunt-launch.js')))throw new Error(`installer worker agents: ${r.stdout}${r.stderr}${text}`);const differ=fs.readdirSync(path.join(root,'agents')).filter(f=>fs.readFileSync(path.join(root,'agents',f),'utf8')!==fs.readFileSync(path.join(home,'.claude','agents',f),'utf8'));if(differ.length)throw new Error(`installed agents differ from the plugin's: ${differ}`);ok('installer-writes-user-worker-agents')}finally{rm(home)}}else console.log('installer-writes-user-worker-agents: SKIP')
- if(ps){const home=fs.mkdtempSync(path.join(os.tmpdir(),'vh-home-')),pkg=fs.mkdtempSync(path.join(os.tmpdir(),'vh-pkg-'));try{for(const f of ['vuln-hunt.js','vuln-hunt-attest.js','vuln-hunt-options.js','Get-VulnHuntAttestation.ps1','Test-VulnHuntPrereqs.ps1','Compare-VulnHuntPostflight.ps1','vuln-hunt-launch.js','Install-VulnHunt.ps1'])fs.copyFileSync(path.join(root,f),path.join(pkg,f));const defs=JSON.parse(fs.readFileSync(path.join(root,'vuln-hunt-agents.json'),'utf8')),tricky='Reads "quoted" C:\\paths\\ only';defs['vuln-hunt-researcher'].description=tricky;fs.writeFileSync(path.join(pkg,'vuln-hunt-agents.json'),JSON.stringify(defs));const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(pkg,'Install-VulnHunt.ps1')],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow:[0,1]}),text=fs.readFileSync(path.join(home,'.claude','agents','vuln-hunt-researcher.md'),'utf8'),m=/\ndescription: (.*)\n/.exec(text);if(r.status!==0||!m||JSON.parse(m[1])!==tricky)throw new Error(`installer description escaping: ${r.stderr}${text}`);ok('installer-escapes-agent-descriptions')}finally{rm(home);rm(pkg)}}else console.log('installer-escapes-agent-descriptions: SKIP')
+ if(ps){const home=fs.mkdtempSync(path.join(os.tmpdir(),'vh-home-'));try{const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'Install-VulnHunt.ps1')],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow:[0,1]});const md=path.join(home,'.claude','agents','vuln-hunt-researcher.md'),text=fs.existsSync(md)?fs.readFileSync(md,'utf8'):'';if(r.status!==0||!/^---\nname: vuln-hunt-researcher\n[\s\S]*\ntools: Read, Glob, Grep\n[\s\S]*\nomitClaudeMd: true\n---\n/.test(text)||!fs.existsSync(path.join(home,'.claude','vuln-hunt','vuln-hunt-launch.js')))throw new Error(`installer worker agents: ${r.stdout}${r.stderr}${text}`);const differ=fs.readdirSync(path.join(root,'agents')).filter(f=>fs.readFileSync(path.join(root,'agents',f),'utf8')!==fs.readFileSync(path.join(home,'.claude','agents',f),'utf8'));if(differ.length)throw new Error(`installed agents differ from the plugin's: ${differ}`);if(!fs.readFileSync(path.join(home,'.claude','vuln-hunt','vuln-hunt-options.js')).equals(fs.readFileSync(path.join(root,'vuln-hunt-options.js'))))throw Error('installed options differ');
+ ok('installer-writes-user-worker-agents');
+ const install=(args,allow=[0])=>sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'Install-VulnHunt.ps1'),...args],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow});
+ const tool=path.join(home,'.claude','vuln-hunt','vuln-hunt-launch.js');
+ const original=fs.readFileSync(tool);
+ install(['-Status']);
+ fs.writeFileSync(tool,'local edit');fs.writeFileSync(md,text.toUpperCase());
+ install(['-Status'],[1]);install(['-DryRun']);
+ if(fs.readFileSync(tool,'utf8')!=='local edit')throw Error('preview wrote files');
+ install([]);install(['-Status']);
+ if(!fs.readFileSync(tool).equals(original))throw Error('helper not replaced');
+ install(['-Rollback']);
+ if(fs.readFileSync(tool,'utf8')!=='local edit'||fs.readFileSync(md,'utf8')!==text.toUpperCase())throw Error('byte-exact restore failed');
+ install([]);fs.writeFileSync(md,'new edit');install(['-Uninstall']);
+ if(fs.readFileSync(tool,'utf8')!=='local edit'||fs.readFileSync(md,'utf8')!=='new edit')throw Error('uninstall lost edits');
+ ok('installer-preview-health-backup-rollback-uninstall')}finally{rm(home)}}else console.log('installer-writes-user-worker-agents: SKIP')
+ if(ps){const home=fs.mkdtempSync(path.join(os.tmpdir(),'vh-home-')),pkg=fs.mkdtempSync(path.join(os.tmpdir(),'vh-pkg-'));try{for(const f of ['vuln-hunt.js','vuln-hunt-attest.js','vuln-hunt-options.js','Get-VulnHuntAttestation.ps1','Test-VulnHuntPrereqs.ps1','Compare-VulnHuntPostflight.ps1','vuln-hunt-launch.js','Install-VulnHunt.ps1'])fs.copyFileSync(path.join(root,f),path.join(pkg,f));const defs=JSON.parse(fs.readFileSync(path.join(root,'vuln-hunt-agents.json'),'utf8')),tricky='Reads "quoted" C:\\paths\\ only';defs['vuln-hunt-researcher'].description=tricky;fs.writeFileSync(path.join(pkg,'vuln-hunt-agents.json'),JSON.stringify(defs));const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(pkg,'Install-VulnHunt.ps1')],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow:[0,1]}),text=fs.readFileSync(path.join(home,'.claude','agents','vuln-hunt-researcher.md'),'utf8'),m=/\ndescription: (.*)\n/.exec(text);if(r.status!==0||!m||JSON.parse(m[1])!==tricky)throw new Error(`installer description escaping: ${r.stderr}${text}`);ok('installer-escapes-agent-descriptions');
+ const installer=path.join(pkg,'Install-VulnHunt.ps1'),installed=path.join(home,'.claude','workflows','vuln-hunt.js');
+ const local=Buffer.from('Local workflow');fs.writeFileSync(installed,local);
+ fs.writeFileSync(path.join(home,'.claude','vuln-hunt','vuln-hunt-launch.js'),'second');
+ fs.writeFileSync(installer,fs.readFileSync(installer,'utf8').replace('    Write-InstalledFile $change.path $change.bytes', "    if ($applied.Count -eq 1) { throw 'test interruption' }\n    Write-InstalledFile $change.path $change.bytes"));
+ const interrupted=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',installer],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow:[1]});
+ if(!interrupted.stderr.includes('test interruption')||!fs.readFileSync(installed).equals(local))throw Error('partial write rollback failed');
+ ok('installer-rolls-back-mid-write')
+ // Simulate an abrupt exit after the first replacement, bypassing the catch block.
+ fs.writeFileSync(installer,fs.readFileSync(installer,'utf8').replace("throw 'test interruption'","exit 37"));
+ const recover=(args,allow=[0])=>sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',installer,...args],
+   {cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow});
+ recover([],[37]);
+ const replaced=fs.readFileSync(installed);
+ if(replaced.equals(local))throw Error('abrupt exit did not exercise replacement');
+ recover(['-Status'],[1]);
+ recover(['-DryRun','-Rollback']);
+ if(!fs.readFileSync(installed).equals(replaced))throw Error('recovery preview changed files');
+ fs.writeFileSync(installed,'new user edit');
+ recover(['-Rollback'],[1]);
+ if(fs.readFileSync(installed,'utf8')!=='new user edit')throw Error('recovery lost edits');
+ fs.writeFileSync(installed,replaced);
+ recover(['-Rollback']);
+ if(!fs.readFileSync(installed).equals(local))throw Error('abrupt exit recovery lost original bytes');
+ ok('installer-recovers-after-process-exit')}finally{rm(home);rm(pkg)}}else console.log('installer-escapes-agent-descriptions: SKIP')
  await workflowTests();
  await require('./options.js').optionsTests();
  if(deferred.length){console.error(`FAILED: ${deferred.join(', ')}`);process.exit(1)}
