@@ -13,7 +13,7 @@ body:
     attributes:
       label: vuln-hunt version
       description: The `version` in `.claude-plugin/plugin.json` of your install (`/plugin` shows it), or the commit you run from.
-      placeholder: 0.1.1
+      placeholder: 0.1.2
     validations:
       required: true
   - type: input

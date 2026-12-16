@@ -78,3 +78,10 @@ To try a change in Claude Code, load the plugin from your clone for one session 
 ## License
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+
+### Manual installer inventory
+
+Keep old package paths in the installer’s historical list when files are renamed or retired.
+Never derive new write destinations from a saved inventory alone. Exercise addition, retirement,
+rollback, abrupt interruption and edits on Windows before tagging the same tested commit.
+Run the checksum check on the final tree.

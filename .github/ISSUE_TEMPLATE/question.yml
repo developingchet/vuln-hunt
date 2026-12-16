@@ -28,4 +28,4 @@ body:
     attributes:
       label: Versions
       description: vuln-hunt version, Claude Code version and operating system.
-      placeholder: vuln-hunt 0.1.1, Claude Code 2.1.325, Ubuntu 24.04
+      placeholder: vuln-hunt 0.1.2, Claude Code 2.1.325, Ubuntu 24.04
