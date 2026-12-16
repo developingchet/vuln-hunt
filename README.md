@@ -781,8 +781,13 @@ On Windows, without the plugin system, from a clone of this repository:
 ```
 
 Preview changes with `-DryRun`, including `-Rollback -DryRun` and `-Uninstall -DryRun`.
-Use `-Status` to compare the installed inventory with this package. A missing or changed file
-returns a failing exit code. `-Rollback` undoes the latest managed installation if its files
+Use `-Status` to compare the installed inventory with this package. Add `-Json` for
+machine-readable versions and per-file results. Exit 0 means current, 1 indicates
+file differences or a check failure, and 2 means the bytes match but the versions
+differ. Preview upgrades with `-DryRun`. The installer reads format 1 and writes
+format 2. It lists additions and retirements, handles renames as both, restores
+backed-up originals for unchanged retired files and preserves local edits.
+Use the same package that performed the upgrade for rollback. `-Rollback` undoes the latest managed installation if its files
 are unchanged. `-Uninstall` restores pre-existing files and leaves subsequent user edits alone.
 The installer validates the files in memory before replacing anything, keeps recovery copies in
 `~/.claude/vuln-hunt/backups/` and attempts to undo failed writes. Keep that directory private.

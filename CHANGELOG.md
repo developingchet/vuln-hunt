@@ -2,6 +2,8 @@
 
 ## 0.1.2 - 2026-12-15
 
+- Migrate the manual inventory when files change, preserve edited retired files and report version drift with `-Status -Json`.
+
 - The manual Windows installer previews changes, verifies installed files, backs up replaced files,
   and supports rollback after abrupt process exits and safe uninstall. Modified files are preserved on uninstall.
 

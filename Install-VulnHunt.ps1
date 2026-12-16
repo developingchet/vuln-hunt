@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName='Install')]
 param(
   [switch]$DryRun,
+  [Parameter(ParameterSetName='Status')][switch]$Json,
   [Parameter(ParameterSetName='Status',Mandatory)][switch]$Status,
   [Parameter(ParameterSetName='Rollback',Mandatory)][switch]$Rollback,
   [Parameter(ParameterSetName='Uninstall',Mandatory)][switch]$Uninstall,
@@ -126,7 +127,24 @@ function Write-InstalledFile([string]$Path, $Bytes) {
 $state = Join-Path $toolDir 'installation.json'
 $stateHash = Get-CurrentDigest $state
 $inventory = if ($stateHash) { [IO.File]::ReadAllText($state) | ConvertFrom-Json }
-if ($stateHash -and (!$inventory -or $inventory.format -ne 1)) { throw 'Invalid installation inventory' }
+if ($stateHash -and (!$inventory -or $inventory.format -notin 1,2 -or !$inventory.files)) { throw 'Invalid installation inventory' }
+# Retain historical destinations here even after a rename. Inventory data
+# alone cannot authorize a write outside these exact package-owned names.
+$historical = @(
+  'workflows/vuln-hunt.js','vuln-hunt/vuln-hunt-attest.js','vuln-hunt/Get-VulnHuntAttestation.ps1',
+  'vuln-hunt/Test-VulnHuntPrereqs.ps1','vuln-hunt/Compare-VulnHuntPostflight.ps1',
+  'vuln-hunt/vuln-hunt-agents.json','vuln-hunt/vuln-hunt-launch.js','vuln-hunt/vuln-hunt-options.js',
+  'agents/vuln-hunt-researcher.md','agents/vuln-hunt-mechanic.md','agents/vuln-hunt-reporter.md'
+)
+$allowed = @($payload.Keys) + $historical
+$installed = @{}
+foreach ($item in $inventory.files) {
+  $name = [string]$item.path
+  if ($allowed -cnotcontains $name -or $installed.ContainsKey($name) -or $item.hash -notmatch '^[a-f0-9]{64}$') {
+    throw "Invalid or unsupported inventory entry: $name"
+  }
+  $installed[$name] = $item
+}
 $archive = Join-Path $toolDir 'backups'
 function Read-Backup([string]$Id, [string]$Relative, [string]$Digest) {
   if ($Id -cnotmatch '^\d{8}-\d{6}-\d{3}-[a-f0-9]{8}$') { throw 'Invalid backup id' }
@@ -146,7 +164,7 @@ if (Get-CurrentDigest $pending) {
   $seen = @{}
   foreach ($entry in $plan.changes) {
     $rel = [string]$entry.relative
-    if ($seen.ContainsKey($rel) -or ($rel -cne 'installation.json' -and @($payload.Keys) -cnotcontains $rel)) {
+    if ($seen.ContainsKey($rel) -or ($rel -cne 'installation.json' -and $allowed -cnotcontains $rel)) {
       throw "Invalid recovery entry: $rel"
     }
     $seen[$rel] = $true
@@ -171,33 +189,46 @@ if (Get-CurrentDigest $pending) {
 if (($Status -or $Uninstall -or $Rollback) -and !$inventory) { throw 'No managed installation found' }
 $manifest = Join-Path $PSScriptRoot '.claude-plugin/plugin.json'
 $version = if (Test-Path -LiteralPath $manifest) { ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json).version } else { 'local' }
-if ($inventory) { Write-Host "Installed version $($inventory.version), package $version" }
+if ($inventory -and !$Json) { Write-Host "Installed version $($inventory.version), package $version" }
 $records = @()
 $changes = @()
 $issues = 0
-foreach ($rel in $payload.Keys) {
+$healthRows = @()
+$retired = @()
+$membershipChanged = $false
+$paths = @($payload.Keys) + @($installed.Keys | Where-Object { !$payload.Contains($_) } | Sort-Object)
+foreach ($rel in $paths) {
+  $prior = $installed[$rel]
+  $inPackage = $payload.Contains($rel)
+  if (!$prior -and ($Uninstall -or $Rollback)) { continue }
   $dst = Join-Path $claude $rel
   $before = Get-CurrentDigest $dst
-  $expected = Get-ByteDigest $payload[$rel]
-  $old = @($inventory.files | Where-Object { $_.path -ceq $rel })
-  if ($inventory -and $old.Count -ne 1) { throw "Invalid inventory entry for $rel" }
-  $prior = $old | Select-Object -First 1
+  $expected = if ($inPackage) { Get-ByteDigest $payload[$rel] }
+  if (!$prior -or !$inPackage) { $membershipChanged = $true }
   if ($Status) {
-    $health = if (!$before) { 'missing' } elseif ($before -ne $prior.hash) { 'modified' } elseif ($before -ne $expected) { 'different package' } else { 'ok' }
+    $health = if (!$inPackage) { 'retired' } elseif (!$prior) { 'new' } elseif (!$before) { 'missing' }
+      elseif ($before -ne $prior.hash) { 'modified' } elseif ($before -ne $expected) { 'different package' } else { 'ok' }
     if ($health -ne 'ok') { $issues++ }
-    Write-Host "$health  $dst"
+    $healthRows += [ordered]@{ path=$rel; status=$health }
+    if (!$Json) { Write-Host "$health  $dst" }
     continue
+  }
+  $retiring = !$inPackage -and !$Rollback -and !$Uninstall
+  if ($retiring) { Write-Host "Retire  $dst" }
+  elseif (!$prior) { Write-Host "Add to inventory  $dst" }
+  if ($DryRun -and $prior -and $before -and $before -ne $prior.hash) {
+    Write-Host "Locally edited  $dst"
   }
   $bytes = $payload[$rel]
   $original = $prior.original
   $originalId = $prior.originalId
-  if ($Rollback -or $Uninstall) {
+  if ($Rollback -or $Uninstall -or $retiring) {
     if ($before -ne $prior.hash) {
       if ($Rollback) { throw "Rollback refused for changed file: $dst" }
       Write-Warning "Preserved changed or missing file: $dst"
       continue
     }
-    if ($Uninstall -and $originalId -eq 'keep') { continue }
+    if (($Uninstall -or $retiring) -and $originalId -eq 'keep') { Write-Host "Keep pre-existing file  $dst"; continue }
     if ($Rollback) {
       if ($prior.previous -eq $before) { continue }
       $original = $prior.previous
@@ -205,6 +236,7 @@ foreach ($rel in $payload.Keys) {
     }
     $bytes = $null
     if ($original) { $bytes = Read-Backup $originalId $rel $original }
+    if ($retiring) { $retired += [ordered]@{ path=$rel; before=$before; after=[string]$original } }
   } elseif (!$prior -or $before -ne $prior.hash) {
     # Preserve pre-existing and locally edited bytes, including case-only changes.
     $original = $before
@@ -212,17 +244,46 @@ foreach ($rel in $payload.Keys) {
     if ($before -and $before -eq $expected) { $originalId = 'keep' }
   }
   if ($originalId -eq 'keep' -and $expected -ne $before) { $originalId = $nonce }
-  $records += [ordered]@{ path=$rel; hash=$expected; previous=[string]$before; original=[string]$original; originalId=$originalId }
-  if ($null -ne $bytes -and $before -eq (Get-ByteDigest $bytes)) { continue }
+  if ($inPackage) {
+    $records += [ordered]@{ path=$rel; hash=$expected; previous=[string]$before; original=[string]$original; originalId=$originalId }
+  }
+  if ($null -ne $bytes -and $before -eq (Get-ByteDigest $bytes)) {
+    if ($DryRun) { Write-Host "Unchanged  $dst" }
+    continue
+  }
   $changes += [pscustomobject]@{ path=$dst; relative=$rel; before=$before; bytes=$bytes }
 }
-if ($Status) { if ($issues) { throw "$issues installation differences" }; return }
-if (!$changes.Count -and $inventory -and !$Uninstall -and !$Rollback -and $inventory.version -eq $version) { Write-Host 'Already current'; return }
+if ($Status) {
+  $health = if ($issues) { 'differences' } elseif ($inventory.version -ne $version) { 'version-mismatch' } else { 'current' }
+  if ($Json) {
+    [ordered]@{ status=$health; installedVersion=$inventory.version; packageVersion=$version; files=$healthRows } | ConvertTo-Json -Depth 4
+  } else { Write-Host "Installation status: $health" }
+  if ($issues) { exit 1 }
+  if ($health -eq 'version-mismatch') { exit 2 }
+  return
+}
+if ($Rollback) {
+  $restoring = @{}
+  foreach ($entry in $inventory.retired) {
+    $rel = [string]$entry.path
+    if ($allowed -cnotcontains $rel -or $installed.ContainsKey($rel) -or $restoring.ContainsKey($rel)) { throw "Invalid retired entry: $rel" }
+    $restoring[$rel] = $true
+    $dst = Join-Path $claude $rel
+    $before = Get-CurrentDigest $dst
+    if ([string]$before -ne [string]$entry.after) { throw "Rollback refused for changed retired file: $dst" }
+    $bytes = Read-Backup $inventory.id $rel $entry.before
+    $changes += [pscustomobject]@{ path=$dst; relative=$rel; before=$before; bytes=$bytes }
+  }
+}
+if (!$changes.Count -and !$membershipChanged -and $inventory.format -eq 2 -and !$Uninstall -and !$Rollback -and $inventory.version -eq $version) {
+  Write-Host 'Already current'
+  return
+}
 $newState = $null
 if ($Rollback -and $inventory.previousState) {
   $newState = Read-Backup $inventory.id 'installation.json' $inventory.previousState
 } elseif (!$Rollback -and !$Uninstall) {
-  $newState = $utf8.GetBytes(([ordered]@{ format=1; version=$version; id=$nonce; previousState=[string]$stateHash; files=$records } | ConvertTo-Json -Depth 5))
+  $newState = $utf8.GetBytes(([ordered]@{ format=2; version=$version; id=$nonce; previousState=[string]$stateHash; files=$records; retired=$retired } | ConvertTo-Json -Depth 5))
 }
 $changes += [pscustomobject]@{ path=$state; relative='installation.json'; before=$stateHash; bytes=$newState }
 foreach ($change in $changes) {

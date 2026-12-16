@@ -460,9 +460,34 @@ async function workflowTests(){
  const install=(args,allow=[0])=>sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'Install-VulnHunt.ps1'),...args],{cwd:home,env:{...process.env,USERPROFILE:home,HOME:home},allow});
  const tool=path.join(home,'.claude','vuln-hunt','vuln-hunt-launch.js');
  const original=fs.readFileSync(tool);
+ const inventoryFile=path.join(home,'.claude','vuln-hunt','installation.json');
+ const initial=fs.readFileSync(inventoryFile);
+ const previous=JSON.parse(initial);
+ previous.format=1;
+ previous.version='0.0.1';
+ fs.writeFileSync(inventoryFile,JSON.stringify(previous));
+ const status=(code=0)=>JSON.parse(install(['-Status','-Json'],[code]).stdout);
+ if(status(2).status!=='version-mismatch')throw Error('different version reported current');
+ const helper='vuln-hunt/vuln-hunt-options.js';
+ const oldHelper=path.join(home,'.claude',helper);
+ const helperBytes=fs.readFileSync(oldHelper);
+ previous.files=previous.files.filter(f=>f.path!==helper);
+ fs.writeFileSync(inventoryFile,JSON.stringify(previous));
+ fs.unlinkSync(oldHelper);
+ if(!status(1).files.some(f=>f.path===helper&&f.status==='new'))throw Error('addition not recognized');
+ if(!install(['-DryRun']).stdout.includes('Add to inventory')||fs.existsSync(oldHelper))throw Error('addition preview changed files');
+ install([]);
+ if(status().status!=='current'||!fs.readFileSync(oldHelper).equals(helperBytes))throw Error('upgrade did not add helper');
+ install(['-Rollback']);
+ if(fs.existsSync(oldHelper)||JSON.parse(fs.readFileSync(inventoryFile)).format!==1)throw Error('rollback failed to restore old inventory');
+ fs.writeFileSync(oldHelper,helperBytes);
+ fs.writeFileSync(inventoryFile,initial);
+ ok('installer-upgrades-legacy-inventory-and-reports-version');
  install(['-Status']);
  fs.writeFileSync(tool,'local edit');fs.writeFileSync(md,text.toUpperCase());
- install(['-Status'],[1]);install(['-DryRun']);
+ install(['-Status'],[1]);
+ const plan=install(['-DryRun']).stdout;
+ if(!plan.includes('Unchanged')||!plan.includes('Locally edited'))throw Error('incomplete upgrade preview');
  if(fs.readFileSync(tool,'utf8')!=='local edit')throw Error('preview wrote files');
  install([]);install(['-Status']);
  if(!fs.readFileSync(tool).equals(original))throw Error('helper not replaced');
@@ -495,7 +520,40 @@ async function workflowTests(){
  fs.writeFileSync(installed,replaced);
  recover(['-Rollback']);
  if(!fs.readFileSync(installed).equals(local))throw Error('abrupt exit recovery lost original bytes');
- ok('installer-recovers-after-process-exit')}finally{rm(home);rm(pkg)}}else console.log('installer-escapes-agent-descriptions: SKIP')
+ ok('installer-recovers-after-process-exit')
+ // Model a rename in a temporary package. Only the installer fixture changes.
+ const marker='function Get-ByteDigest';
+ const renamed=fs.readFileSync(path.join(root,'Install-VulnHunt.ps1'),'utf8').replace(marker,
+   "$payload['vuln-hunt/replacement.txt'] = $utf8.GetBytes('replacement')\n$payload.Remove('vuln-hunt/vuln-hunt-options.js')\n"+marker);
+ const retired=path.join(home,'.claude','vuln-hunt','vuln-hunt-options.js');
+ const replacement=path.join(home,'.claude','vuln-hunt','replacement.txt');
+ const beforeRename=fs.readFileSync(retired);
+ fs.writeFileSync(installer,renamed);
+ const info=JSON.parse(recover(['-Status','-Json'],[1]).stdout);
+ if(!info.files.some(f=>f.status==='retired')||!info.files.some(f=>f.status==='new'))throw Error('retired helper absent from status');
+ const preview=recover(['-DryRun']).stdout;
+ if(!preview.includes('Retire')||fs.existsSync(replacement)||!fs.existsSync(retired))throw Error('unsafe rename preview');
+ const write='    Write-InstalledFile $change.path $change.bytes';
+ fs.writeFileSync(installer,renamed.replace(write,"    if ($change.relative -eq 'installation.json') { exit 37 }\n"+write));
+ recover([],[37]);
+ if(fs.existsSync(retired)||!fs.existsSync(replacement))throw Error('interruption missed rename');
+ recover(['-Rollback']);
+ if(!fs.readFileSync(retired).equals(beforeRename)||fs.existsSync(replacement))throw Error('interrupted rename recovery failed');
+ ok('installer-recovers-interrupted-rename');
+ fs.writeFileSync(installer,renamed);
+ recover([]);
+ if(fs.existsSync(retired)||!fs.existsSync(replacement))throw Error('rename incomplete');
+ fs.writeFileSync(retired,'personal');
+ recover(['-Rollback'],[1]);
+ if(fs.readFileSync(retired,'utf8')!=='personal')throw Error('rollback lost edits');
+ fs.unlinkSync(retired);
+ recover(['-Rollback']);
+ if(!fs.readFileSync(retired).equals(beforeRename)||fs.existsSync(replacement))throw Error('rename rollback failed');
+ fs.writeFileSync(retired,'edited');
+ recover([]);
+ recover(['-Uninstall']);
+ if(fs.readFileSync(retired,'utf8')!=='edited'||fs.existsSync(replacement))throw Error('retired user edits lost');
+ ok('installer-renames-and-preserves-retired-edits')}finally{rm(home);rm(pkg)}}else console.log('installer-escapes-agent-descriptions: SKIP')
  await workflowTests();
  await require('./options.js').optionsTests();
  if(deferred.length){console.error(`FAILED: ${deferred.join(', ')}`);process.exit(1)}
