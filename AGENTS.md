@@ -13,7 +13,7 @@ vuln-hunt is a Claude Code plugin: a dynamic workflow (`vuln-hunt.js`) that spli
 | `agents/*.md`, `vuln-hunt-agents.json` | The three worker agents, as plugin agents and as the JSON the launcher and `Install-VulnHunt.ps1` use. |
 | `skills/{scan,options,helpers}/SKILL.md` | The plugin's skills. |
 | `*.ps1` | Windows wrappers: manual installer, prerequisite check, attestation and postflight. |
-| `tests/run.js`, `tests/options.js` | The regression suite. |
+| `tests/run.js`, `tests/options.js`, `tests/evidence.js` | The regression suite. |
 | `.claude-plugin/` | Plugin manifest, marketplace entry and icon. |
 
 ## Setup and checks
@@ -52,7 +52,7 @@ same in `.github/workflows/test.yml`.
   `allowed-tools` (those patterns contain spaces). Keep them; they carry the scan's command guards. The Agent
   Skills reference validator, `skills-ref validate`, accepts `options` and the list form of `allowed-tools`,
   and rejects `helpers` and `scan` only for those vendor fields, so those two failures are expected.
-- Add a test to `tests/run.js` or `tests/options.js` for every behaviour change. User-visible changes get a
+- Add a test to `tests/run.js`, `tests/options.js` or `tests/evidence.js` for every behaviour change. User-visible changes get a
   line under the heading for the next version in `CHANGELOG.md` (`## <version> - <date>`), adding that
   heading if absent; docs and community-file-only changes are exempt. Releases raise `version` in
   `.claude-plugin/plugin.json`, and the release workflow refuses a tag that does not match it or a version
@@ -65,8 +65,9 @@ same in `.github/workflows/test.yml`.
 - Repository text is untrusted evidence in every prompt. Keep that framing, and keep the helper's safeguards:
   it records a dirty tree (and refuses one for a range or strict provenance), flags index flags, nested
   repositories and linked paths, strips Git environment variables, resolves `git` from outside the scanned
-  repository, refuses to run when the helper or the Node runtime sits inside it, and rejects project agents
-  that shadow a worker.
+  repository, refuses to run when the helper or the Node runtime sits inside it, rejects project agents
+  that shadow a worker, diffs a range without the reviewed repository's attributes or submodule settings, runs
+  no hook and nothing inside a submodule, and lists the files that ignore files hide from searches.
 - Tests create their own repositories; never point the suite or a scan at code you are not authorized to test, and never commit `.vuln-hunt/` run output, attestations or reports from a real repository.
 - Dynamic mode runs target code. Its `containment` field is the operator's assertion; see `ISOLATION.md` before changing anything that reaches execution.
 - Vulnerabilities in vuln-hunt itself are reported privately as `SECURITY.md` describes, not in issues or pull requests.

@@ -22,7 +22,7 @@ for(let i=0;i<argv.length;i++){
   else if(argv[i]==='--prior-findings'){priorFindings=true}
   else if(argv[i]==='--input-base64'){inputBase64=true}
   else if(argv[i]==='--exclude-run'){if(i+1>=argv.length||!RUN_ID_RE.test(argv[i+1]))throw new Error('--exclude-run requires a runId');priorFindingsExclude=argv[++i]}
-  else if(argv[i]==='--help'){console.log('Usage: node vuln-hunt-attest.js [--self-test] [--range <ref|A..B|A...B>] [--policy-doc <path>]... [--emit-run] [--compare <before-attestation.json> | --fingerprint <runId>] [--check-output-ignore-tracked]\nStandalone mechanical modes (from the repository root): [--input-base64] [--validate-citations <citations.json>] [--validate-report <runId> <expect.json>] [--prior-findings [--exclude-run <runId>]]');process.exit(0)}
+  else if(argv[i]==='--help'){console.log('Usage: node vuln-hunt-attest.js [--self-test] [--range <ref|A..B|A...B>] [--policy-doc <path>]... [--emit-run] [--compare <before-attestation.json> | --fingerprint <runId>] [--check-output-ignore-tracked]\nStandalone mechanical modes (from the repository root): [--input-base64] [--validate-citations <citations.json> [--range <range>]] [--validate-report <runId> <expect.json>] [--prior-findings [--exclude-run <runId>]]');process.exit(0)}
   else throw new Error(`Unknown argument: ${argv[i]}`);
 }
 if(comparePath&&fingerprintRunId)throw new Error('--compare and --fingerprint are mutually exclusive');
@@ -56,7 +56,7 @@ function readRegularFile(p){
     const st=fs.fstatSync(fd,{bigint:true});if(!st.isFile())return{kind:'other'};
     let ls;try{ls=fs.lstatSync(p,{bigint:true})}catch(e){if(e&&e.code==='ENOENT')return{kind:'other'};throw e}
     if(ls.isSymbolicLink()||ls.ino!==st.ino||ls.dev!==st.dev)return{kind:'other'};
-    return{kind:'file',text:fs.readFileSync(fd,'utf8')};
+    const bytes=fs.readFileSync(fd);return{kind:'file',bytes,text:bytes.toString('utf8')};
   }finally{fs.closeSync(fd)}
 }
 // Executables are resolved before Git can name the top level, so every
@@ -95,8 +95,8 @@ const gitExecutable=resolveGitExecutable();
 const helperPath=real(__filename),nodePath=real(process.execPath);
 if(untrusted(helperPath)||untrusted(nodePath))throw new Error('run the installed attestation helper with a Node runtime outside the target repository');
 const env={...process.env};for(const k of Object.keys(env))if(['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_COMMON_DIR','GIT_NAMESPACE','GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM','GIT_CONFIG','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM','GIT_CONFIG_NOSYSTEM','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS','GIT_QUARANTINE_PATH','GIT_SHALLOW_FILE','GIT_EXEC_PATH','GIT_EXTERNAL_DIFF','GIT_DIFF_OPTS','GIT_ATTR_NOSYSTEM','GIT_ATTR_SOURCE'].includes(k)||/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)||/^GIT_TRACE(?:_|$)/.test(k))delete env[k];Object.assign(env,{GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',PAGER:'cat',GIT_NO_LAZY_FETCH:'1',GIT_NO_REPLACE_OBJECTS:'1',NoDefaultCurrentDirectoryInExePath:'1'});
-function git(args,{input=null,allow=[0]}={}){
-  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.pager=cat',...args],{cwd,env,input,encoding:null,maxBuffer:1024*1024*256});
+function git(args,{input=null,allow=[0],extraEnv={}}={}){
+  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','core.pager=cat',...args],{cwd,env:{...env,...extraEnv},input,encoding:null,maxBuffer:1024*1024*256});
   if(!allow.includes(r.status)){const err=(r.stderr||Buffer.alloc(0)).toString('utf8').trim();throw new Error(`git ${args[0]} failed (${r.status}): ${err.slice(0,500)}`)}
   return r;
 }
@@ -164,6 +164,9 @@ const oid=s=>/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(s);
 // and never its files, so the entry is unsupported rather than scanned.
 const safeRel=p=>p.length>0&&!p.endsWith('/')&&!p.includes('\\')&&!/[\0\r\n\t]/.test(p)&&!path.isAbsolute(p)&&!p.split('/').includes('..');
 function rev(ref){const s=text(git(['rev-parse','--verify',`${ref}^{commit}`]));if(!oid(s))throw new Error(`could not resolve commit: ${ref}`);return s}
+// Windows PowerShell 5.1 writes UTF-16LE with a BOM for `>` and prepends a
+// UTF-8 BOM for `Set-Content -Encoding utf8`.
+function readTextFile(p){const b=fs.readFileSync(path.resolve(p));return(b[0]===0xff&&b[1]===0xfe?b.toString('utf16le'):b.toString('utf8')).replace(/^\uFEFF/,'')}
 // --- Standalone mechanical modes --------------------------------------------
 // The workflow dispatches these through the mechanic worker so citation,
 // report and prior-run checks are computed by this trusted helper rather
@@ -180,7 +183,7 @@ function rev(ref){const s=text(git(['rev-parse','--verify',`${ref}^{commit}`]));
 // workflow sends input that way so the command a mechanic copies carries no
 // quote, shell metacharacter or prose taken from repository file names.
 function readJsonArg(p,what){
-  let raw=fs.readFileSync(path.resolve(p),'utf8').replace(/^﻿/,'');
+  let raw=readTextFile(p);
   if(inputBase64){
     const b=raw.replace(/\s+/g,'');
     if(!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(b))throw new Error(`${what} is not valid base64: ${p}`);
@@ -230,18 +233,26 @@ if(validateCitationsPath){
   const ignoreCase=boolConfig('core.ignoreCase'),folded=new Map();
   if(ignoreCase)for(const p of manifest){const k=p.toLowerCase();folded.set(k,folded.has(k)&&folded.get(k)!==p?null:p)}
   const special=stageSpecial(),linkSet=new Set([...special.trackedSymlinks,...special.submodules]);
+  // A path the range removed has no line in the checkout, so a citation to one
+  // is checked against the version the range starts from.
+  const removed=new Map(),removedKey=p=>ignoreCase?p.toLowerCase():p;
+  if(range){const {base,head}=rangeEndpoints(range),raw=zlist(rangeDiff(['--raw','-z','--no-renames','--no-abbrev','--diff-filter=D'],base,head));for(let i=0;i+1<raw.length;i+=2){const m=/^:(\d{6}) \d{6} ([0-9a-f]+) /.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');removed.set(removedKey(raw[i+1]),{regular:m[1].startsWith('100'),oid:m[2]})}}
   const invalid=[],fileLines=new Map();
   const bad=(index,reason)=>({index,reason});
+  const lineCount=b=>{let n=0;for(let i=b.indexOf(10);i>=0;i=b.indexOf(10,i+1))n++;return b.length===0||b[b.length-1]===10?n:n+1};
   const countLines=fd=>{const buf=Buffer.alloc(1<<20);let n=0,bytes=0,last=-1;for(let r;(r=fs.readSync(fd,buf,0,buf.length,null))>0;){bytes+=r;last=buf[r-1];for(let i=0;i<r;i++)if(buf[i]===10)n++}return bytes===0?0:last===10?n:n+1};
   input.forEach((c,index)=>{
     if(!safeRel(c.file)){invalid.push(bad(index,'path is absolute, backslashed, or contains .. or a control character'));return}
     let target=manifestSet.has(c.file)?c.file:undefined;
     if(target===undefined&&ignoreCase){const hit=folded.get(c.file.toLowerCase());if(hit===null){invalid.push(bad(index,'ambiguous letter case: several manifest paths match'));return}target=hit}
-    if(target===undefined){invalid.push(bad(index,'not in the live manifest'));return}
+    const old=target===undefined?removed.get(removedKey(c.file)):undefined;
+    if(target===undefined&&!old){invalid.push(bad(index,'not in the live manifest'));return}
+    if(old)target=`${old.oid}:removed`;
     if(linkSet.has(target)){invalid.push(bad(index,'not a regular file (symlink, submodule or directory)'));return}
     if(!fileLines.has(target)){
       let lines=null,reason=null,fd=null;
-      try{fd=openRepoFile(target);lines=countLines(fd)}catch(e){reason=openFailure(e)||'unreadable'}finally{if(fd!==null)fs.closeSync(fd)}
+      if(old){if(old.regular)lines=lineCount(git(['cat-file','blob',old.oid]).stdout);else reason='not a regular file (symlink, submodule or directory)'}
+      else try{fd=openRepoFile(target);lines=countLines(fd)}catch(e){reason=openFailure(e)||'unreadable'}finally{if(fd!==null)fs.closeSync(fd)}
       fileLines.set(target,{lines,reason});
     }
     const {lines,reason}=fileLines.get(target);
@@ -337,20 +348,62 @@ if(priorFindings){
   }
   emitWithHash({version:3,priorRuns:prior,truncated});process.exit(0);
 }
-function mergeBase(a,b){const s=text(git(['merge-base',a,b]));if(!oid(s))throw new Error(`could not resolve merge-base for ${a} and ${b}`);return s}
-function emptyTree(){const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return s}
+function isShallow(){return text(git(['rev-parse','--is-shallow-repository']))==='true'}
+function shallowHint(){return isShallow()?'; this is a shallow clone, so run git fetch --unshallow and attest the range again':''}
+function mergeBase(a,b){const r=git(['merge-base',a,b],{allow:[0,1]}),s=text(r);if(r.status!==0||!oid(s))throw new Error(`could not resolve merge-base for ${a} and ${b}${shallowHint()}`);return s}
+// Git reports a commit at a shallow boundary as parentless, so the parents are
+// read from the commit object itself: only a commit that names none is a root,
+// and one whose parent was never fetched cannot be compared with anything. As
+// in Git, the parents are the unbroken run of parent lines right after the
+// tree line, their ids may be in either letter case, and a parent line anywhere
+// else in the header means nothing.
+function firstParent(commit,spec){
+  const lines=git(['cat-file','commit',commit]).stdout.toString('latin1').split('\n'),id=`([0-9a-fA-F]{${commit.length}})`,parentLine=new RegExp(`^parent ${id}$`),parents=[];
+  if(!new RegExp(`^tree ${id}$`).test(lines[0]))throw new Error(`malformed commit object: ${commit}`);
+  for(let i=1;lines[i]?.startsWith('parent');i++){const m=parentLine.exec(lines[i]);if(!m)throw new Error(`malformed commit object: ${commit}`);parents.push(m[1].toLowerCase())}
+  if(!parents.length)return emptyTree();
+  if(git(['cat-file','-e',`${parents[0]}^{commit}`],{allow:[0,1,128]}).status!==0)throw new Error(`the parent of ${spec}, ${parents[0]}, is missing from this clone, so the change cannot be determined${shallowHint()}`);
+  return parents[0];
+}
+function emptyTree(){if(emptyTree.oid)return emptyTree.oid;const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return emptyTree.oid=s}
 // Research workers have no shell, so range mode carries the change itself:
 // per-file status, modes and hunk coordinates, plus removed lines, which the
 // checked-out head cannot show. Added lines are read from the head checkout.
-const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144;
+// The change under review also supplies .gitattributes and .gitmodules, which
+// can declare a source file binary or a submodule ignored. Range diffs
+// therefore read attributes from the empty tree, treat every file as text and
+// compare submodule commits whatever ignore setting names them. The repository's
+// own configuration is no more trusted: --submodule=short keeps diff.submodule
+// from running a diff inside a submodule, under that submodule's settings, and
+// -O/dev/null keeps diff.orderFile from choosing which files the cap drops.
+// Whatever still cannot be shown sets rangeEvidenceTruncated.
+const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144,DIFF_BLOB_CAP=33554432;
+function rangeDiff(options,base,head,paths=[]){return git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none','--submodule=short','-O/dev/null',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout}
+// Control characters no source line needs; a removed line holding one is
+// binary data and is left out of the evidence.
+const BINARY_LINE=/[\0-\x08\x0e-\x1a]/;
+function blobSizes(oids){
+  const want=[...new Set(oids)].filter(o=>!/^0+$/.test(o)),sizes=new Map();if(!want.length)return sizes;
+  for(const line of git(['cat-file','--batch-check=%(objectname) %(objectsize)'],{input:Buffer.from(want.join('\n')+'\n')}).stdout.toString('utf8').split('\n')){const m=/^([0-9a-f]+) (\d+)$/.exec(line);if(m)sizes.set(m[1],Number(m[2]))}
+  return sizes;
+}
 function rangeFiles(base,head){
-  const raw=zlist(git(['diff','--raw','-z','-M','--no-abbrev','--no-color','--no-ext-diff','--no-textconv',base,head,'--']).stdout),entries=[];
-  for(let i=0;i<raw.length;){const m=/^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');const two=m[3]==='R'||m[3]==='C';entries.push({status:m[3],oldMode:m[1],newMode:m[2],oldPath:two?raw[i+1]:null,path:two?raw[i+2]:raw[i+1]});i+=two?3:2}
+  const raw=zlist(rangeDiff(['--raw','-z','-M','--no-abbrev'],base,head)),entries=[];
+  for(let i=0;i<raw.length;){const m=/^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*$/.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');const two=m[5]==='R'||m[5]==='C';entries.push({oldOid:m[3],newOid:m[4],status:m[5],oldMode:m[1],newMode:m[2],oldPath:two?raw[i+1]:null,path:two?raw[i+2]:raw[i+1]});i+=two?3:2}
+  // Nothing but this evidence shows a removed file, so removed files are the
+  // last ones the file cap drops.
+  if(entries.length>RANGE_FILE_CAP)entries.sort((a,b)=>(b.status==='D')-(a.status==='D'));
+  const kept=entries.slice(0,RANGE_FILE_CAP),sizes=blobSizes(kept.filter(e=>e.oldMode!=='160000'&&e.newMode!=='160000').flatMap(e=>[e.oldOid,e.newOid]));
   let budget=REMOVED_TOTAL_CAP,evidenceTruncated=false;
-  const files=entries.slice(0,RANGE_FILE_CAP).map(e=>{
+  const files=kept.map(({oldOid,newOid,...e})=>{
     const f={...e,binary:false,submodule:e.oldMode==='160000'||e.newMode==='160000',hunks:[],removedTruncated:false};
-    if(f.submodule)return f;
-    const r=git(['--literal-pathspecs','diff','-U0','-M','--no-color','--no-ext-diff','--no-textconv',base,head,'--',...(e.oldPath?[e.oldPath]:[]),e.path]).stdout.toString('utf8');
+    if(f.submodule){evidenceTruncated=true;return f}
+    if(Math.max(sizes.get(oldOid)||0,sizes.get(newOid)||0)>DIFF_BLOB_CAP){f.removedTruncated=evidenceTruncated=true;return f}
+    // A pathspec also matches everything below a directory of that name, so a
+    // file replaced by a directory, or the reverse, could be paired with a file
+    // in it. A rename compares the two blobs listed above, and any other change
+    // is held to its own status.
+    const hunkOptions=['-U0','--inter-hunk-context=0','--text'],r=(e.oldPath?rangeDiff(hunkOptions,oldOid,newOid):rangeDiff([...hunkOptions,'--no-renames',`--diff-filter=${e.status}`],base,head,[e.path])).toString('utf8');
     let hunk=null,used=0;
     for(const line of r.split('\n')){
       // A type change prints two diffs for one path; the second one's ---
@@ -358,22 +411,29 @@ function rangeFiles(base,head){
       if(line.startsWith('diff --git ')){hunk=null;continue}
       const h=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if(h){hunk={oldStart:+h[1],oldLines:h[2]===undefined?1:+h[2],newStart:+h[3],newLines:h[4]===undefined?1:+h[4],removed:''};f.hunks.push(hunk);continue}
-      if(!hunk){if(/^Binary files /.test(line))f.binary=true;continue}
+      if(!hunk)continue;
+      if(BINARY_LINE.test(line)){f.binary=true;if(line.startsWith('-'))f.removedTruncated=true;continue}
       if(line.startsWith('-')){const add=line.slice(1)+'\n';if(used+add.length>REMOVED_FILE_CAP||add.length>budget){f.removedTruncated=true;continue}hunk.removed+=add;used+=add.length;budget-=add.length}
     }
+    // Contents that differ without a hunk are a change this evidence misses.
+    if(!f.hunks.length&&oldOid!==newOid&&(sizes.get(oldOid)||sizes.get(newOid)))f.removedTruncated=true;
     if(f.removedTruncated)evidenceTruncated=true;
     return f;
   });
   return{rangeFiles:files,rangeFilesTruncated:entries.length>files.length,rangeEvidenceTruncated:evidenceTruncated};
 }
-function rangeInfo(spec){
-  if(!spec)return{range:null,rangeBase:'',rangeHead:'',changedRaw:Buffer.alloc(0),rangeFiles:[],rangeFilesTruncated:false,rangeEvidenceTruncated:false};
+function rangeEndpoints(spec){
   let base,head;const parts=rangeParts(spec);
   if(parts?.symmetric){const ra=rev(parts.a),rb=rev(parts.b);base=mergeBase(ra,rb);head=rb}
   else if(parts){base=rev(parts.a);head=rev(parts.b)}
-  else {head=rev(spec);const p=git(['rev-parse','--verify',`${spec}^1^{commit}`],{allow:[0,128]});base=p.status===0?text(p):emptyTree()}
+  else {head=rev(spec);base=firstParent(head,spec)}
+  return{base,head};
+}
+function rangeInfo(spec){
+  if(!spec)return{range:null,rangeBase:'',rangeHead:'',changedRaw:Buffer.alloc(0),rangeFiles:[],rangeFilesTruncated:false,rangeEvidenceTruncated:false};
+  const {base,head}=rangeEndpoints(spec);
   // --no-renames lists both sides of a rename whatever diff.renames says.
-  const changedRaw=git(['diff','--name-only','-z','--no-renames','--no-ext-diff','--no-textconv',base,head,'--']).stdout;
+  const changedRaw=rangeDiff(['--name-only','-z','--no-renames'],base,head);
   return{range:spec,rangeBase:base,rangeHead:head,changedRaw,...rangeFiles(base,head)};
 }
 function stageSpecial(){
@@ -443,13 +503,67 @@ function mechanicalUnits(manifest){
     cur.push(a);count+=a.files.length;
   }
   if(cur.length)groups.push(cur);
-  const units=groups.map((g,i)=>{
-    const files=g.flatMap(a=>a.files).sort((x,y)=>order.get(x)-order.get(y)),paths=g.map(a=>a.path).sort(cmp),roots=[...new Set(files.map(f=>f.split('/')[0]))].sort(cmp);
+  const unitOf=new Map(),units=groups.map((g,i)=>{
+    const id=`U${String(i+1).padStart(2,'0')}`,files=g.flatMap(a=>a.files).sort((x,y)=>order.get(x)-order.get(y)),paths=g.map(a=>a.path).sort(cmp),roots=[...new Set(files.map(f=>f.split('/')[0]))].sort(cmp);
     const raw=Buffer.concat(files.map(f=>Buffer.from(`${f}\0`,'utf8')));
-    return{id:`U${String(i+1).padStart(2,'0')}`,paths,roots,fileCount:files.length,membershipHash:hash(raw)};
+    for(const f of files)unitOf.set(f,id);
+    return{id,paths,roots,fileCount:files.length,membershipHash:hash(raw)};
   });
   const canon=Buffer.from(units.map(u=>`${u.id}\0${u.fileCount}\0${u.membershipHash}\0${u.paths.join('\0')}\0`).join(''),'utf8');
-  return{mechanicalUnitTarget:UNIT_TARGET,mechanicalUnitCap:UNIT_CAP,units,unitsHash:hash(canon)};
+  return{unitOf,mechanicalUnitTarget:UNIT_TARGET,mechanicalUnitCap:UNIT_CAP,units,unitsHash:hash(canon)};
+}
+// Claude Code's Grep runs ripgrep, which skips the files .gitignore, .ignore
+// and .rgignore name, tracked or not, and Grep leaves out version-control
+// folders. A repository can therefore hide attested source from every search
+// that starts at a directory. searchHidden lists those files per unit, so that
+// the workflow can have them opened by path.
+const SEARCH_IGNORE_FILES=['.gitignore','.ignore','.rgignore'],SEARCH_SKIPPED_DIRS=new Set(['.git','.svn','.hg','.bzr','.jj','.sl']),SEARCH_HIDDEN_CAP=64,IGNORE_FILE_CAP=1048576,WILDCARD_CAP=16384;
+// Git evaluates the patterns, but ripgrep reads some lines differently: braces
+// are alternatives, any trailing whitespace is trimmed, even when that leaves a
+// lone backslash, and a bracket expression can match a slash. It also stops
+// reading at bytes that are not UTF-8 and drops a whole file whose wildcard
+// patterns compile to more than its size limit, which takes about 36 KiB of the
+// costliest ones; plain names and *.ext patterns are not compiled. A negation
+// lost that way hides files Git shows, so an ignore file of that kind, or one
+// that is a link or too large, counts as hiding all files below it.
+const SIMPLE_CLASS=/\[(?:[a-z]-[a-z]|[A-Z]-[A-Z]|\d-\d|[\w.~#@$%+=,\r])+-?\]/g,READ_DIFFERENTLY=/[[{\0-\x08\x0b-\x1f\x7f\ufeff]|[\s\x85\\]$/,EXTENSION_PATTERN=/^!?\*\.[\w+-]+\/?$/;
+// The older macOS template names the Finder's "Icon<CR>" file with a bare
+// carriage return, which ripgrep trims, so there the line hides "Icon" instead.
+const ALL_BELOW=/^/,ICON_BELOW=/(?:^|\/)Icon(?:\/|$)/;
+// The files that an ignore file may hide from ripgrep beyond those Git matches.
+function hiddenBeyondGit(bytes){
+  let text,wildcardBytes=0,reach=null;try{text=dec.decode(bytes)}catch{return ALL_BELOW}
+  for(let line of text.split('\n')){
+    if(line.startsWith('#'))continue;
+    if(line.endsWith('\r'))line=line.slice(0,-1);
+    if(line==='Icon\r'){reach=ICON_BELOW;continue}
+    let end=line.length;while(end>0&&line[end-1]===' ')end--;line=line.slice(0,end);
+    if(READ_DIFFERENTLY.test(line.replace(SIMPLE_CLASS,'x')))return ALL_BELOW;
+    if(/[*?[]/.test(line)&&!EXTENSION_PATTERN.test(line)&&(wildcardBytes+=Buffer.byteLength(line)+1)>WILDCARD_CAP)return ALL_BELOW;
+  }
+  return reach;
+}
+function ignoreFileReach(rel){
+  const st=fs.lstatSync(path.join(cwd,...rel.split('/')),{throwIfNoEntry:false});if(!st||st.isDirectory())return null;
+  let fd=null;try{fd=openRepoFile(rel);const b=readBounded(fd,IGNORE_FILE_CAP);return b===null?ALL_BELOW:hiddenBeyondGit(b)}
+  catch(e){if(!openFailure(e))throw e;return ALL_BELOW}
+  finally{if(fd!==null)fs.closeSync(fd)}
+}
+// readable maps each regular file that is not empty to whether it is text.
+function searchHidden(readable,unitOf,hasUntracked){
+  const dirsOf=p=>{const out=[''];for(let i=p.indexOf('/');i>=0;i=p.indexOf('/',i+1))out.push(p.slice(0,i));return out};
+  const matched=new Set(),beyondGit=new Map(),dirs=new Set(),extend=(d,reach)=>{if(reach&&beyondGit.get(d)!==ALL_BELOW)beyondGit.set(d,reach)};
+  // ripgrep compares letter case whatever core.ignoreCase says.
+  for(const rule of ['--exclude-standard','--exclude-per-directory=.ignore','--exclude-per-directory=.rgignore'])for(const p of git(['-c','core.ignoreCase=false','ls-files','--cached',...(hasUntracked?['--others']:[]),'--ignored',rule,'-z']).stdout.toString('utf8').split('\0'))if(readable.has(p))matched.add(p);
+  for(const p of readable.keys())for(const d of dirsOf(p))dirs.add(d);
+  for(const d of dirs)for(const n of SEARCH_IGNORE_FILES)extend(d,ignoreFileReach(d?`${d}/${n}`:n));
+  const local=readRegularFile(path.resolve(cwd,text(git(['rev-parse','--git-path','info/exclude']))));if(local.kind!=='missing')extend('',local.kind==='file'?hiddenBeyondGit(local.bytes):ALL_BELOW);
+  const rows=new Map();
+  for(const [p,isText] of readable){
+    if(!matched.has(p)&&!p.split('/').some(s=>SEARCH_SKIPPED_DIRS.has(s))&&!dirsOf(p).some(d=>beyondGit.get(d)?.test(p)))continue;
+    const id=unitOf.get(p);if(!rows.has(id))rows.set(id,{text:[],binary:[]});rows.get(id)[isText?'text':'binary'].push(p);
+  }
+  return[...rows].sort(([a],[b])=>cmp(a,b)).map(([unitId,r])=>({unitId,count:r.text.length+r.binary.length,textCount:r.text.length,files:[...r.text,...r.binary].slice(0,SEARCH_HIDDEN_CAP)}));
 }
 const partialClone=isPartialClone(),graftsPresent=hasGrafts(),alternatesPresent=hasAlternates();if(alternatesPresent)throw new Error('Git object alternates detected; external attestation refuses external object stores. Use a standalone fully hydrated clone');if(range&&graftsPresent)throw new Error('Git info/grafts detected; remove it before range attestation because it rewrites commit ancestry');if(range&&partialClone)throw new Error('partial clone detected; range attestation refuses commands that may demand-fetch missing objects. Use a fully hydrated clone');
 const revision=rev('HEAD'),trackedRaw=git(['ls-files','--cached','-z']).stdout,manifestRaw=git(['ls-files','--cached','--others',...untrackedFilter,'-z']).stdout,manifest=zlist(manifestRaw);
@@ -460,28 +574,34 @@ const unsafePaths=manifest.filter(p=>!safeRel(p)),untracked=zlist(git(['ls-files
 const hiddenEntries=zlist(git(['ls-files','-v','-z']).stdout).filter(e=>/^(?:[a-z]|S) /.test(e)).map(e=>e.slice(2));
 if(hiddenEntries.length){const msg=`index entries marked assume-unchanged or skip-worktree hide working-tree edits from Git (${hiddenEntries.slice(0,5).join(', ')}${hiddenEntries.length>5?', ...':''}); clear them with git update-index --no-assume-unchanged --no-skip-worktree, or disable sparse checkout`;if(range)throw new Error(`${msg} before range attestation`);process.stderr.write(`warning: ${msg}. The worktree is attested as DIRTY.\n`)}
 let worktreeState,dirty;
+// Asking whether a submodule's own files changed would run Git inside it, under
+// that submodule's configuration and content filters. Both comparisons look
+// only at which commit it has checked out, whatever .gitmodules says to ignore.
+// git status compares the files because git diff would write the refreshed
+// index back, optional locks or not, and run the repository's hook for that.
 if(partialClone){worktreeState='UNKNOWN_PARTIAL';dirty=false}
-else {const staged=git(['diff-index','--cached','--quiet','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{const unstaged=git(['diff','--quiet','--no-ext-diff','--no-textconv','HEAD','--'],{allow:[0,1]});worktreeState=unstaged.status===1?'DIRTY':'CLEAN';dirty=unstaged.status===1}}
+else {const staged=git(['diff-index','--cached','--quiet','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{dirty=git(['status','--porcelain','--untracked-files=no','--ignore-submodules=dirty']).stdout.length>0;worktreeState=dirty?'DIRTY':'CLEAN'}}
 const ri=rangeInfo(range),changed=zlist(ri.changedRaw),runId=fingerprintRunId||crypto.randomUUID();
 // contentHash binds the working-tree bytes of every manifest entry, so a
 // DIRTY attestation still detects later edits. Bytes are read directly, never
 // through Git filters; links and submodules contribute only their kind.
 const lfsPointers=[],contentParts=[],trackedSymlinkSet=new Set(special.trackedSymlinks),submoduleSet=new Set(special.submodules),deletedSet=new Set(deletedTracked);let lfsPointerCount=0;
-function fileDigest(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,'r'),buf=Buffer.alloc(1<<20);let head=Buffer.alloc(0);try{for(let n;(n=fs.readSync(fd,buf,0,buf.length,null))>0;){if(head.length<160)head=Buffer.concat([head,buf.subarray(0,Math.min(n,160-head.length))]);h.update(buf.subarray(0,n))}}finally{fs.closeSync(fd)}return{digest:h.digest('hex'),head}}
+function fileDigest(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,'r'),buf=Buffer.alloc(1<<20);let head=Buffer.alloc(0),size=0,binary=false;try{for(let n;(n=fs.readSync(fd,buf,0,buf.length,null))>0;){size+=n;binary=binary||buf.subarray(0,n).includes(0);if(head.length<160)head=Buffer.concat([head,buf.subarray(0,Math.min(n,160-head.length))]);h.update(buf.subarray(0,n))}}finally{fs.closeSync(fd)}return{digest:h.digest('hex'),head,size,binary}}
+const readable=new Map();
 for(const rel of manifest){
   let kind='missing',digest='';
   if(submoduleSet.has(rel))kind='submodule';
   else if(!deletedSet.has(rel)&&safeRel(rel))try{
     const p=path.resolve(cwd,rel),st=fs.lstatSync(p);
     if(st.isSymbolicLink()){kind='symlink';digest=crypto.createHash('sha256').update(fs.readlinkSync(p)).digest('hex');if(!trackedSymlinkSet.has(rel)&&!unsafePaths.includes(rel))unsafePaths.push(rel)}
-    else if(st.isFile()){kind='file';const r=fileDigest(p);digest=r.digest;if(r.head.toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1\n')){lfsPointerCount++;if(lfsPointers.length<64)lfsPointers.push(rel)}}
+    else if(st.isFile()){kind='file';const r=fileDigest(p);digest=r.digest;if(r.size)readable.set(rel,!r.binary);if(r.head.toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1\n')){lfsPointerCount++;if(lfsPointers.length<64)lfsPointers.push(rel)}}
     else kind='other';
   }catch(e){if(!e||!['ENOENT','ENOTDIR'].includes(e.code))throw e}
   contentParts.push(Buffer.from(`${rel}\0${kind}\0${digest}\0`,'utf8'));
 }
 const contentHash=crypto.createHash('sha256').update(Buffer.concat(contentParts)).digest('hex');
 const rootCounts=Object.create(null);for(const p of manifest){const root=p.split('/')[0];rootCounts[root]=(rootCounts[root]||0)+1}
-const unitInfo=mechanicalUnits(manifest);
+const {unitOf,...unitInfo}=mechanicalUnits(manifest),searchHiddenRows=searchHidden(readable,unitOf,untracked.length>0);
 const ignoreCase=boolConfig('core.ignoreCase'),caseMap=new Map(),caseCollisions=[];let caseCollisionCount=0;if(ignoreCase)for(const p of manifest){const k=p.normalize('NFC').toLowerCase();if(caseMap.has(k)&&caseMap.get(k)!==p){caseCollisionCount++;if(caseCollisions.length<32)caseCollisions.push([caseMap.get(k),p])}else caseMap.set(k,p)}
 // Policy documents are repository-local files the operator names as security
 // context. They are hashed into the attestation, so their bytes are covered by
@@ -500,11 +620,11 @@ for(const p of policyDocArgs){
   policyDocEntries.push({path:p,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
 }
 if(new Set(policyDocEntries.map(d=>policyFold(d.path))).size!==policyDocEntries.length)throw new Error('--policy-doc names the same document twice');
-const out={version:5,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:text(git(['rev-parse','--is-shallow-repository']))==='true',partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
+const out={version:6,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:isShallow(),partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,searchHidden:searchHiddenRows,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
 // Every field that describes repository state. stateHash summarizes them so
 // the workflow can compare a short --fingerprint line instead of the whole
 // attestation.
-const STATE_FIELDS=['version','repoRoot','revision','dirty','worktreeState','customFiltersCount','customFiltersHash','customFilterDrivers','manifestHash','contentHash','totalFiles','rootCounts','mechanicalUnitTarget','mechanicalUnitCap','units','unitsHash','policyDocs','trackedSymlinks','submodules','deletedTracked','sparse','shallow','partialClone','graftsPresent','alternatesPresent','ignoreCase','caseCollisionCount','caseCollisions','lfsPointers','lfsPointerCount','lfsPointersTruncated','unsupportedPaths','range','rangeBase','rangeHead','changedFiles','changedFilesTruncated','changedFilesHash','changedFilesCount','rangeFiles','rangeFilesTruncated','rangeEvidenceTruncated'];
+const STATE_FIELDS=['version','repoRoot','revision','dirty','worktreeState','customFiltersCount','customFiltersHash','customFilterDrivers','manifestHash','contentHash','totalFiles','rootCounts','mechanicalUnitTarget','mechanicalUnitCap','units','unitsHash','policyDocs','trackedSymlinks','submodules','deletedTracked','sparse','shallow','partialClone','graftsPresent','alternatesPresent','ignoreCase','caseCollisionCount','caseCollisions','lfsPointers','lfsPointerCount','lfsPointersTruncated','searchHidden','unsupportedPaths','range','rangeBase','rangeHead','changedFiles','changedFilesTruncated','changedFilesHash','changedFilesCount','rangeFiles','rangeFilesTruncated','rangeEvidenceTruncated'];
 // Keys are sorted at every level so the workflow, which recomputes this hash
 // over the attestation it was handed, does not depend on key order surviving
 // the trip through the model that passes it along.
@@ -514,7 +634,7 @@ out.stateHash=crypto.createHash('sha256').update(JSON.stringify(STATE_FIELDS.map
 // helper's own repository-boundary check from the repository root, which the
 // workflow cannot repeat, so the workflow requires them to equal the attested
 // helperPath and nodePath.
-if(fingerprintRunId){emit({version:5,runId,repoRoot,revision,worktreeState,manifestHash:out.manifestHash,contentHash,stateHash:out.stateHash,outputPathSafe:out.outputPathSafe,helperPath:out.helperPath,nodePath:out.nodePath,policyDocCount:policyDocEntries.length});process.exit(0)}
+if(fingerprintRunId){emit({version:6,runId,repoRoot,revision,worktreeState,manifestHash:out.manifestHash,contentHash,stateHash:out.stateHash,outputPathSafe:out.outputPathSafe,helperPath:out.helperPath,nodePath:out.nodePath,policyDocCount:policyDocEntries.length});process.exit(0)}
 // --emit-run writes a private run directory outside the repository holding
 // the attestation and a generated workflow script with the attestation
 // embedded verbatim. The session then calls the Workflow tool with that
@@ -566,5 +686,4 @@ if(emitRun){
   fs.writeFileSync(scriptPath,script,{mode:0o600});
   emit({version:2,ok:true,runDir,attestationPath,scriptPath,runId:out.runId,stateHash:out.stateHash,attestationBytes:Buffer.byteLength(json),templatePath:template.path.replace(/\\/g,'/'),templateHash:template.sha256,scriptHash:crypto.createHash('sha256').update(script).digest('hex'),policyDocs:policyDocEntries.map(d=>d.path)});process.exit(0);
 }
-// Windows PowerShell 5.1 `Set-Content -Encoding utf8` prepends a BOM.
-if(comparePath){const before=JSON.parse(fs.readFileSync(path.resolve(comparePath),'utf8').replace(/^﻿/,'')),mismatches=STATE_FIELDS.filter(k=>JSON.stringify(before?.[k]??null)!==JSON.stringify(out?.[k]??null));emit({ok:mismatches.length===0,mismatches,beforeRunId:before?.runId||null,currentRunId:out.runId,current:out});process.exitCode=mismatches.length?2:0}else emit(out);
+if(comparePath){const before=JSON.parse(readTextFile(comparePath)),mismatches=STATE_FIELDS.filter(k=>JSON.stringify(before?.[k]??null)!==JSON.stringify(out?.[k]??null));emit({ok:mismatches.length===0,mismatches,beforeRunId:before?.runId||null,currentRunId:out.runId,current:out});process.exitCode=mismatches.length?2:0}else emit(out);

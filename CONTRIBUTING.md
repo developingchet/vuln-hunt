@@ -51,7 +51,7 @@ To try a change in Claude Code, load the plugin from your clone for one session 
   tables with `node vuln-hunt-options.js --table` and `node vuln-hunt-options.js --presets-table`.
 - Keep `agents/*.md` and `vuln-hunt-agents.json` in step. A change to a worker's tools needs a reason in the pull
   request; the researcher stays read-only (Read, Glob, Grep).
-- Add a test to `tests/run.js` or `tests/options.js` for every behaviour change, and a line to `CHANGELOG.md` for
+- Add a test to `tests/run.js`, `tests/options.js` or `tests/evidence.js` for every behaviour change, and a line to `CHANGELOG.md` for
   every user-visible one; docs and community-file-only changes are exempt.
 - Regenerate `SHA256SUMS.txt` from the repository root after changing, adding or removing a file outside
   `.github/`:

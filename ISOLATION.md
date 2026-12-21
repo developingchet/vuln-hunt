@@ -111,7 +111,7 @@ Keep both; a sandbox is not a reason to drop the guards.
 
 Research stages run as the `vuln-hunt-researcher` worker, which has only Read, Glob and Grep and starts without
 `CLAUDE.md`, so a misled researcher cannot run commands, write files or reach the network. That limits what injected
-text can make a researcher do, but it is not containment: the mechanic and reporter workers can run commands, and in
-an ordinary session a subdirectory `CLAUDE.md` still loads when a worker reads files there. Starting the session
+text can make a researcher do, but it is not containment: the mechanic and reporter workers can run commands, the
+reporter receives text derived from the scanned code, and in an ordinary session a subdirectory `CLAUDE.md` still loads when a worker reads files there. Starting the session
 through `vuln-hunt-launch.js` also leaves out project settings, hooks, `CLAUDE.md` files and MCP servers. For a
 hostile repository, whole-session isolation is still what sets the limit.
