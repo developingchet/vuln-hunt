@@ -77,6 +77,19 @@ function submoduleTests(){
   }finally{rm(d);rm(s)}
 }
 
-async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests()}
+// Windows PowerShell 5.1 redirects to UTF-16.
+function baselineEncodingTests(){
+  const out=temp();try{withRepo(d=>{
+    put(d,{'caf\u00e9.c':'x'});commit(d,'one');const file=path.join(out,'before.json');
+    fs.writeFileSync(file,Buffer.from(`\uFEFF${JSON.stringify(attest(d))}\r\n`,'utf16le'));const x=attest(d,'--compare',file);
+    check('postflight-accepts-utf16-bom',x.ok,()=>x.mismatches.join());
+    if(process.platform!=='win32'||spawnSync('powershell.exe',['-NoProfile','-Command','exit 0']).status!==0){console.log('postflight-wrapper-reads-redirected-baseline: SKIP');return}
+    const quote=s=>`'${s.replace(/'/g,"''")}'`,script=n=>`& ${quote(path.join(root,n))}`;
+    const r=sh('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-Command',`${script('Get-VulnHuntAttestation.ps1')} > ${quote(file)}; ${script('Compare-VulnHuntPostflight.ps1')} -BeforeFile ${quote(file)}`],{cwd:d,allow:[0,1]});
+    check('postflight-wrapper-reads-redirected-baseline',fs.readFileSync(file).subarray(0,2).toString('hex')==='fffe'&&r.status===0&&/matches the pre-run attestation/.test(r.stdout),()=>r.stdout+r.stderr);
+  })}finally{rm(out)}
+}
+
+async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests()}
 module.exports={evidenceTests};
 if(require.main===module)evidenceTests().then(()=>console.log('EVIDENCE TESTS PASSED')).catch(e=>{console.error(e.stack||e);process.exit(1)});

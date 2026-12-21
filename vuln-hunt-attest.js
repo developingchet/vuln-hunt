@@ -164,6 +164,9 @@ const oid=s=>/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(s);
 // and never its files, so the entry is unsupported rather than scanned.
 const safeRel=p=>p.length>0&&!p.endsWith('/')&&!p.includes('\\')&&!/[\0\r\n\t]/.test(p)&&!path.isAbsolute(p)&&!p.split('/').includes('..');
 function rev(ref){const s=text(git(['rev-parse','--verify',`${ref}^{commit}`]));if(!oid(s))throw new Error(`could not resolve commit: ${ref}`);return s}
+// Windows PowerShell 5.1 writes UTF-16LE with a BOM for `>` and prepends a
+// UTF-8 BOM for `Set-Content -Encoding utf8`.
+function readTextFile(p){const b=fs.readFileSync(path.resolve(p));return(b[0]===0xff&&b[1]===0xfe?b.toString('utf16le'):b.toString('utf8')).replace(/^\uFEFF/,'')}
 // --- Standalone mechanical modes --------------------------------------------
 // The workflow dispatches these through the mechanic worker so citation,
 // report and prior-run checks are computed by this trusted helper rather
@@ -180,7 +183,7 @@ function rev(ref){const s=text(git(['rev-parse','--verify',`${ref}^{commit}`]));
 // workflow sends input that way so the command a mechanic copies carries no
 // quote, shell metacharacter or prose taken from repository file names.
 function readJsonArg(p,what){
-  let raw=fs.readFileSync(path.resolve(p),'utf8').replace(/^﻿/,'');
+  let raw=readTextFile(p);
   if(inputBase64){
     const b=raw.replace(/\s+/g,'');
     if(!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(b))throw new Error(`${what} is not valid base64: ${p}`);
@@ -606,5 +609,4 @@ if(emitRun){
   fs.writeFileSync(scriptPath,script,{mode:0o600});
   emit({version:2,ok:true,runDir,attestationPath,scriptPath,runId:out.runId,stateHash:out.stateHash,attestationBytes:Buffer.byteLength(json),templatePath:template.path.replace(/\\/g,'/'),templateHash:template.sha256,scriptHash:crypto.createHash('sha256').update(script).digest('hex'),policyDocs:policyDocEntries.map(d=>d.path)});process.exit(0);
 }
-// Windows PowerShell 5.1 `Set-Content -Encoding utf8` prepends a BOM.
-if(comparePath){const before=JSON.parse(fs.readFileSync(path.resolve(comparePath),'utf8').replace(/^﻿/,'')),mismatches=STATE_FIELDS.filter(k=>JSON.stringify(before?.[k]??null)!==JSON.stringify(out?.[k]??null));emit({ok:mismatches.length===0,mismatches,beforeRunId:before?.runId||null,currentRunId:out.runId,current:out});process.exitCode=mismatches.length?2:0}else emit(out);
+if(comparePath){const before=JSON.parse(readTextFile(comparePath)),mismatches=STATE_FIELDS.filter(k=>JSON.stringify(before?.[k]??null)!==JSON.stringify(out?.[k]??null));emit({ok:mismatches.length===0,mismatches,beforeRunId:before?.runId||null,currentRunId:out.runId,current:out});process.exitCode=mismatches.length?2:0}else emit(out);

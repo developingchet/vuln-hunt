@@ -542,7 +542,7 @@ node "<plugin folder>/vuln-hunt-attest.js" --compare /tmp/vuln-hunt-before.json
 
 Pass the same `--range` and `--policy-doc` list to both for a change review. On Windows,
 `Compare-VulnHuntPostflight.ps1 -BeforeFile <file>` does the same from PowerShell 5.1 or 7.3+, with `-Range` and
-a repeatable `-PolicyDoc` for the same purpose.
+a repeatable `-PolicyDoc` for the same purpose. It reads a baseline saved with `>` from either version.
 
 ### Policy documents
 
