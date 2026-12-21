@@ -139,7 +139,19 @@ function searchHiddenTests(){
   check('ordinary-ignore-patterns-list-only-their-matches',hidden({...tree,'.gitignore':'# build {output}\n[Bb]in/\n*.py[cod]\n*.[0-9]\r\n._[a-z_-]\nlib/  \n'})==='lib/three.js');
   // ripgrep reads these lines more widely than Git does.
   const below='src/.ignore,src/one.js,src/two.py';
-  for(const [name,line] of [['braces','*.{js,py}'],['trailing-tab','one.js\t'],['negated-class','x[!y]z'],['wide-range','a[+-9]b'],['class-escape','a[\\]]b']])check(`ignore-pattern-ripgrep-reads-differently-hides-its-directory-${name}`,hidden({...tree,'src/.ignore':`${line}\n`})===below);
+  for(const [name,line] of [['braces','*.{js,py}'],['trailing-tab','one.js\t'],['negated-class','x[!y]z'],['wide-range','a[+-9]b'],['class-escape','a[\\]]b'],['nul','!one.js\0x'],['control-character','!one.js\x01'],['lone-backslash','!one.js\\  '],['invalid-utf-8',Buffer.from('!one.js\n# caf\xe9\n','latin1')],['many-wildcards','!x*y?\n'.repeat(4000)]])check(`ignore-pattern-ripgrep-reads-differently-hides-its-directory-${name}`,hidden({...tree,'src/.ignore':typeof line==='string'?`${line}\n`:line})===below);
+  check('long-list-of-plain-names-lists-only-its-matches',hidden({...tree,'.gitignore':`${Array.from({length:9000},(_,i)=>`gen/file${i}.txt\n*.x${i}\n`).join('')}lib/\n`})==='lib/three.js');
+  // GitHub's macOS template has named the Finder's Icon<CR> file in both forms.
+  const icon={...tree,'src/Icon/index.js':'i\n'};
+  check('macos-icon-pattern-hides-nothing-else',hidden({...icon,'.gitignore':'.DS_Store\nIcon[\r]\n'})==='');
+  check('older-macos-icon-pattern-hides-only-icon',hidden({...icon,'.gitignore':'.DS_Store\nIcon\r\r\n'})==='src/Icon/index.js');
+  const started=Date.now();check('long-run-of-spaces-read-in-linear-time',hidden({...tree,'.ignore':`a${' '.repeat(600000)}x\n`})===''&&Date.now()-started<20000,()=>`${Date.now()-started} ms`);
+  withRepo(d=>{
+    put(d,{...tree,'.ignore':'*.js\n!ONE.js\n'});commit(d,'one');git(d,'config','core.ignoreCase','true');const listed=()=>attest(d).searchHidden.flatMap(r=>r.files).sort().join();
+    const cased=listed();check('negation-in-another-letter-case-hides-the-file',cased==='app.js,lib/three.js,src/one.js',cased);
+    fs.writeFileSync(path.join(d,'.git','info','exclude'),'!one.js\0x\n');const all=listed();
+    check('local-exclude-file-ripgrep-reads-differently-hides-everything',all==='.ignore,app.js,lib/three.js,src/one.js,src/two.py',all);
+  });
   check('version-control-folders-listed',hidden({...tree,'.svn/x.js':'x\n','src/.hg/y.js':'y\n'})==='.svn/x.js,src/.hg/y.js');
   withRepo(d=>{
     put(d,{...tree,'.gitignore':'out/\n','out/.gitkeep':'','out/logo.png':'\x89PNG\0','out/run.js':'r\n'});commit(d,'one');

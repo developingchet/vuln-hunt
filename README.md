@@ -540,8 +540,11 @@ The file list holds every tracked file, but Claude Code's Grep follows `.gitigno
 local ignore settings even for tracked files, and leaves out version-control folders such as `.svn`. A search from a
 directory then finds nothing in such a file, and an ignore file committed to the repository can cause that on
 purpose. The helper lists these files per unit in `searchHidden`, up to 64 names each with the full count. Git
-evaluates the patterns; an ignore file that is a link, is over 1 MiB, or holds a line that ripgrep reads more widely
-than Git (braces, trailing tabs, unusual bracket expressions) counts as hiding everything below it.
+evaluates the patterns, with letter case compared as ripgrep does. An ignore file that ripgrep may read differently
+counts as hiding everything below it: one that is a link, is over 1 MiB, is not UTF-8, has more than 16 KiB of
+wildcard patterns (plain names and `*.ext` do not count), or holds a line with braces, a control character, an
+unusual bracket expression, or a tab or backslash at its end. The older macOS template's `Icon` line, which ends in
+an extra carriage return, counts as hiding only paths named `Icon`.
 
 Every research prompt names the files and asks for them to be opened by path, which works whatever the ignore files
 say. A unit with hidden source counts as fully reviewed only when its receipts cite enough of those files, on the

@@ -56,7 +56,7 @@ function readRegularFile(p){
     const st=fs.fstatSync(fd,{bigint:true});if(!st.isFile())return{kind:'other'};
     let ls;try{ls=fs.lstatSync(p,{bigint:true})}catch(e){if(e&&e.code==='ENOENT')return{kind:'other'};throw e}
     if(ls.isSymbolicLink()||ls.ino!==st.ino||ls.dev!==st.dev)return{kind:'other'};
-    return{kind:'file',text:fs.readFileSync(fd,'utf8')};
+    const bytes=fs.readFileSync(fd);return{kind:'file',bytes,text:bytes.toString('utf8')};
   }finally{fs.closeSync(fd)}
 }
 // Executables are resolved before Git can name the top level, so every
@@ -509,30 +509,50 @@ function mechanicalUnits(manifest){
 // folders. A repository can therefore hide attested source from every search
 // that starts at a directory. searchHidden lists those files per unit, so that
 // the workflow can have them opened by path.
-const SEARCH_IGNORE_FILES=['.gitignore','.ignore','.rgignore'],SEARCH_SKIPPED_DIRS=new Set(['.git','.svn','.hg','.bzr','.jj','.sl']),SEARCH_HIDDEN_CAP=64,IGNORE_FILE_CAP=1048576;
-// Git evaluates the patterns, but ripgrep reads some lines more widely: braces
-// are alternatives, any trailing whitespace is trimmed and a bracket
-// expression can match a slash. An ignore file with a line of that kind, or
-// one that is a link or too large, counts as hiding all files below it.
-const SIMPLE_CLASS=/\[(?:[a-z]-[a-z]|[A-Z]-[A-Z]|\d-\d|[\w.~#@$%+=,])+-?\]/g;
-const readsAsInGit=text=>text.split('\n').every(line=>{const s=line.replace(/\r$/,'').replace(/ +$/,'');return s.startsWith('#')||!/[[{]|[\s\x85]$/.test(s.replace(SIMPLE_CLASS,''))});
-function ignoreFileReadsAsInGit(rel){
-  const st=fs.lstatSync(path.join(cwd,...rel.split('/')),{throwIfNoEntry:false});if(!st||st.isDirectory())return true;
-  let fd=null;try{fd=openRepoFile(rel);const b=readBounded(fd,IGNORE_FILE_CAP);return b!==null&&readsAsInGit(b.toString('utf8'))}
-  catch(e){if(!openFailure(e))throw e;return false}
+const SEARCH_IGNORE_FILES=['.gitignore','.ignore','.rgignore'],SEARCH_SKIPPED_DIRS=new Set(['.git','.svn','.hg','.bzr','.jj','.sl']),SEARCH_HIDDEN_CAP=64,IGNORE_FILE_CAP=1048576,WILDCARD_CAP=16384;
+// Git evaluates the patterns, but ripgrep reads some lines differently: braces
+// are alternatives, any trailing whitespace is trimmed, even when that leaves a
+// lone backslash, and a bracket expression can match a slash. It also stops
+// reading at bytes that are not UTF-8 and drops a whole file whose wildcard
+// patterns compile to more than its size limit, which takes about 36 KiB of the
+// costliest ones; plain names and *.ext patterns are not compiled. A negation
+// lost that way hides files Git shows, so an ignore file of that kind, or one
+// that is a link or too large, counts as hiding all files below it.
+const SIMPLE_CLASS=/\[(?:[a-z]-[a-z]|[A-Z]-[A-Z]|\d-\d|[\w.~#@$%+=,\r])+-?\]/g,READ_DIFFERENTLY=/[[{\0-\x08\x0b-\x1f\x7f\ufeff]|[\s\x85\\]$/,EXTENSION_PATTERN=/^!?\*\.[\w+-]+\/?$/;
+// The older macOS template names the Finder's "Icon<CR>" file with a bare
+// carriage return, which ripgrep trims, so there the line hides "Icon" instead.
+const ALL_BELOW=/^/,ICON_BELOW=/(?:^|\/)Icon(?:\/|$)/;
+// The files that an ignore file may hide from ripgrep beyond those Git matches.
+function hiddenBeyondGit(bytes){
+  let text,wildcardBytes=0,reach=null;try{text=dec.decode(bytes)}catch{return ALL_BELOW}
+  for(let line of text.split('\n')){
+    if(line.startsWith('#'))continue;
+    if(line.endsWith('\r'))line=line.slice(0,-1);
+    if(line==='Icon\r'){reach=ICON_BELOW;continue}
+    let end=line.length;while(end>0&&line[end-1]===' ')end--;line=line.slice(0,end);
+    if(READ_DIFFERENTLY.test(line.replace(SIMPLE_CLASS,'x')))return ALL_BELOW;
+    if(/[*?[]/.test(line)&&!EXTENSION_PATTERN.test(line)&&(wildcardBytes+=Buffer.byteLength(line)+1)>WILDCARD_CAP)return ALL_BELOW;
+  }
+  return reach;
+}
+function ignoreFileReach(rel){
+  const st=fs.lstatSync(path.join(cwd,...rel.split('/')),{throwIfNoEntry:false});if(!st||st.isDirectory())return null;
+  let fd=null;try{fd=openRepoFile(rel);const b=readBounded(fd,IGNORE_FILE_CAP);return b===null?ALL_BELOW:hiddenBeyondGit(b)}
+  catch(e){if(!openFailure(e))throw e;return ALL_BELOW}
   finally{if(fd!==null)fs.closeSync(fd)}
 }
 // readable maps each regular file that is not empty to whether it is text.
 function searchHidden(readable,unitOf,hasUntracked){
   const dirsOf=p=>{const out=[''];for(let i=p.indexOf('/');i>=0;i=p.indexOf('/',i+1))out.push(p.slice(0,i));return out};
-  const matched=new Set(),hidingAll=new Set(),dirs=new Set();
-  for(const rule of ['--exclude-standard','--exclude-per-directory=.ignore','--exclude-per-directory=.rgignore'])for(const p of git(['ls-files','--cached',...(hasUntracked?['--others']:[]),'--ignored',rule,'-z']).stdout.toString('utf8').split('\0'))if(readable.has(p))matched.add(p);
+  const matched=new Set(),beyondGit=new Map(),dirs=new Set(),extend=(d,reach)=>{if(reach&&beyondGit.get(d)!==ALL_BELOW)beyondGit.set(d,reach)};
+  // ripgrep compares letter case whatever core.ignoreCase says.
+  for(const rule of ['--exclude-standard','--exclude-per-directory=.ignore','--exclude-per-directory=.rgignore'])for(const p of git(['-c','core.ignoreCase=false','ls-files','--cached',...(hasUntracked?['--others']:[]),'--ignored',rule,'-z']).stdout.toString('utf8').split('\0'))if(readable.has(p))matched.add(p);
   for(const p of readable.keys())for(const d of dirsOf(p))dirs.add(d);
-  for(const d of dirs)if(SEARCH_IGNORE_FILES.some(n=>!ignoreFileReadsAsInGit(d?`${d}/${n}`:n)))hidingAll.add(d);
-  const local=readRegularFile(path.resolve(cwd,text(git(['rev-parse','--git-path','info/exclude']))));if(local.kind==='other'||(local.kind==='file'&&!readsAsInGit(local.text)))hidingAll.add('');
+  for(const d of dirs)for(const n of SEARCH_IGNORE_FILES)extend(d,ignoreFileReach(d?`${d}/${n}`:n));
+  const local=readRegularFile(path.resolve(cwd,text(git(['rev-parse','--git-path','info/exclude']))));if(local.kind!=='missing')extend('',local.kind==='file'?hiddenBeyondGit(local.bytes):ALL_BELOW);
   const rows=new Map();
   for(const [p,isText] of readable){
-    if(!matched.has(p)&&!p.split('/').some(s=>SEARCH_SKIPPED_DIRS.has(s))&&!dirsOf(p).some(d=>hidingAll.has(d)))continue;
+    if(!matched.has(p)&&!p.split('/').some(s=>SEARCH_SKIPPED_DIRS.has(s))&&!dirsOf(p).some(d=>beyondGit.get(d)?.test(p)))continue;
     const id=unitOf.get(p);if(!rows.has(id))rows.set(id,{text:[],binary:[]});rows.get(id)[isText?'text':'binary'].push(p);
   }
   return[...rows].sort(([a],[b])=>cmp(a,b)).map(([unitId,r])=>({unitId,count:r.text.length+r.binary.length,textCount:r.text.length,files:[...r.text,...r.binary].slice(0,SEARCH_HIDDEN_CAP)}));
