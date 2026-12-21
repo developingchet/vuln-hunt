@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 - 2026-12-21
+
+- A change review covers removed files. A removed file that belonged to no work unit reached no hunter, and a
+  finding on it was dropped. It now goes to the nearest unit, and findings and citations may name it. A unit that
+  holds part of the change is researched even when recon would skip it.
+- Range evidence no longer depends on the reviewed repository's `.gitattributes` or `.gitmodules`, which could
+  present a source file as binary or leave out a submodule commit. Evidence that cannot be shown sets
+  `rangeEvidenceTruncated`, and the result and the report name the files in `rangeEvidenceGaps`. A submodule change
+  always sets it, since submodule contents are not scanned.
+- Files that `.gitignore`, `.ignore` or `.rgignore` hide from the researchers' searches are listed in the attestation
+  as `searchHidden` and opened by path. A unit with such files is fully reviewed only when its receipts cite enough
+  of them, so some units that were `deep-reviewed` before can now be `receipt-thin`.
+- The attestation version is 6. The workflow refuses a version 5 attestation; run the helper again after updating.
+- `--range REF` in a shallow clone that lacks REF's parent is refused with a hint to run `git fetch --unshallow`,
+  instead of presenting the whole tree as the change. A root commit still compares with the empty tree.
+- The attestation runs nothing that a submodule configures. A submodule at another commit still makes the tree
+  DIRTY; edited files inside a submodule no longer do.
+- When the closing source check gives no answer, the log and the report say so, and `sourceCheckExitCode` keeps the
+  helper's exit code.
+- Candidates without a reviewable file, line or root cause are listed in the result as `discardedCandidates`.
+- `--compare` and `Compare-VulnHuntPostflight.ps1` read a baseline saved with `>` in Windows PowerShell 5.1.
+
 ## 0.1.2 - 2026-12-15
 
 - Migrate the manual inventory when files change, preserve edited retired files and report version drift with `-Status -Json`.
