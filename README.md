@@ -550,8 +550,9 @@ an extra carriage return, counts as hiding only paths named `Icon`.
 Every research prompt names the files and asks for them to be opened by path, which works whatever the ignore files
 say. A unit with hidden source counts as fully reviewed only when its receipts cite enough of those files, on the
 same scale as the unit itself; otherwise it is `receipt-thin`. Empty and binary files need no receipt. Ignore files
-in the directories above the repository root are not examined, and Grep also reports no match in a file that holds a
-NUL byte, which the researchers are told.
+in the directories above the repository root are not examined, nor is your own global Git ignore file when the
+repository's configuration names another one in `core.excludesFile`. Grep also reports no match in a file that holds
+a NUL byte, which the researchers are told.
 
 ### Freshness and postflight
 
