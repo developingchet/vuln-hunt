@@ -96,7 +96,7 @@ const helperPath=real(__filename),nodePath=real(process.execPath);
 if(untrusted(helperPath)||untrusted(nodePath))throw new Error('run the installed attestation helper with a Node runtime outside the target repository');
 const env={...process.env};for(const k of Object.keys(env))if(['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_COMMON_DIR','GIT_NAMESPACE','GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM','GIT_CONFIG','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM','GIT_CONFIG_NOSYSTEM','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS','GIT_QUARANTINE_PATH','GIT_SHALLOW_FILE','GIT_EXEC_PATH','GIT_EXTERNAL_DIFF','GIT_DIFF_OPTS','GIT_ATTR_NOSYSTEM','GIT_ATTR_SOURCE'].includes(k)||/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)||/^GIT_TRACE(?:_|$)/.test(k))delete env[k];Object.assign(env,{GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',PAGER:'cat',GIT_NO_LAZY_FETCH:'1',GIT_NO_REPLACE_OBJECTS:'1',NoDefaultCurrentDirectoryInExePath:'1'});
 function git(args,{input=null,allow=[0],extraEnv={}}={}){
-  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.pager=cat',...args],{cwd,env:{...env,...extraEnv},input,encoding:null,maxBuffer:1024*1024*256});
+  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','core.pager=cat',...args],{cwd,env:{...env,...extraEnv},input,encoding:null,maxBuffer:1024*1024*256});
   if(!allow.includes(r.status)){const err=(r.stderr||Buffer.alloc(0)).toString('utf8').trim();throw new Error(`git ${args[0]} failed (${r.status}): ${err.slice(0,500)}`)}
   return r;
 }
@@ -355,11 +355,12 @@ function mergeBase(a,b){const r=git(['merge-base',a,b],{allow:[0,1]}),s=text(r);
 // read from the commit object itself: only a commit that names none is a root,
 // and one whose parent was never fetched cannot be compared with anything. As
 // in Git, the parents are the unbroken run of parent lines right after the
-// tree line; a parent line anywhere else in the header means nothing.
+// tree line, their ids may be in either letter case, and a parent line anywhere
+// else in the header means nothing.
 function firstParent(commit,spec){
-  const lines=git(['cat-file','commit',commit]).stdout.toString('latin1').split('\n'),id=`[0-9a-f]{${commit.length}}`,parentLine=new RegExp(`^parent (${id})$`),parents=[];
+  const lines=git(['cat-file','commit',commit]).stdout.toString('latin1').split('\n'),id=`([0-9a-fA-F]{${commit.length}})`,parentLine=new RegExp(`^parent ${id}$`),parents=[];
   if(!new RegExp(`^tree ${id}$`).test(lines[0]))throw new Error(`malformed commit object: ${commit}`);
-  for(let i=1,m;(m=parentLine.exec(lines[i]));i++)parents.push(m[1]);
+  for(let i=1;lines[i]?.startsWith('parent');i++){const m=parentLine.exec(lines[i]);if(!m)throw new Error(`malformed commit object: ${commit}`);parents.push(m[1].toLowerCase())}
   if(!parents.length)return emptyTree();
   if(git(['cat-file','-e',`${parents[0]}^{commit}`],{allow:[0,1,128]}).status!==0)throw new Error(`the parent of ${spec}, ${parents[0]}, is missing from this clone, so the change cannot be determined${shallowHint()}`);
   return parents[0];
@@ -371,10 +372,13 @@ function emptyTree(){if(emptyTree.oid)return emptyTree.oid;const s=text(git(['ha
 // The change under review also supplies .gitattributes and .gitmodules, which
 // can declare a source file binary or a submodule ignored. Range diffs
 // therefore read attributes from the empty tree, treat every file as text and
-// compare submodule commits whatever ignore setting names them. Whatever still
-// cannot be shown sets rangeEvidenceTruncated.
+// compare submodule commits whatever ignore setting names them. The repository's
+// own configuration is no more trusted: --submodule=short keeps diff.submodule
+// from running a diff inside a submodule, under that submodule's settings, and
+// -O/dev/null keeps diff.orderFile from choosing which files the cap drops.
+// Whatever still cannot be shown sets rangeEvidenceTruncated.
 const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144,DIFF_BLOB_CAP=33554432;
-function rangeDiff(options,base,head,paths=[]){return git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout}
+function rangeDiff(options,base,head,paths=[]){return git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none','--submodule=short','-O/dev/null',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout}
 // Control characters no source line needs; a removed line holding one is
 // binary data and is left out of the evidence.
 const BINARY_LINE=/[\0-\x08\x0e-\x1a]/;
@@ -395,7 +399,11 @@ function rangeFiles(base,head){
     const f={...e,binary:false,submodule:e.oldMode==='160000'||e.newMode==='160000',hunks:[],removedTruncated:false};
     if(f.submodule){evidenceTruncated=true;return f}
     if(Math.max(sizes.get(oldOid)||0,sizes.get(newOid)||0)>DIFF_BLOB_CAP){f.removedTruncated=evidenceTruncated=true;return f}
-    const r=rangeDiff(['-U0','--inter-hunk-context=0','--text','-M'],base,head,[...(e.oldPath?[e.oldPath]:[]),e.path]).toString('utf8');
+    // A pathspec also matches everything below a directory of that name, so a
+    // file replaced by a directory, or the reverse, could be paired with a file
+    // in it. A rename compares the two blobs listed above, and any other change
+    // is held to its own status.
+    const hunkOptions=['-U0','--inter-hunk-context=0','--text'],r=(e.oldPath?rangeDiff(hunkOptions,oldOid,newOid):rangeDiff([...hunkOptions,'--no-renames',`--diff-filter=${e.status}`],base,head,[e.path])).toString('utf8');
     let hunk=null,used=0;
     for(const line of r.split('\n')){
       // A type change prints two diffs for one path; the second one's ---
@@ -569,8 +577,10 @@ let worktreeState,dirty;
 // Asking whether a submodule's own files changed would run Git inside it, under
 // that submodule's configuration and content filters. Both comparisons look
 // only at which commit it has checked out, whatever .gitmodules says to ignore.
+// git status compares the files because git diff would write the refreshed
+// index back, optional locks or not, and run the repository's hook for that.
 if(partialClone){worktreeState='UNKNOWN_PARTIAL';dirty=false}
-else {const staged=git(['diff-index','--cached','--quiet','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{const unstaged=git(['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});worktreeState=unstaged.status===1?'DIRTY':'CLEAN';dirty=unstaged.status===1}}
+else {const staged=git(['diff-index','--cached','--quiet','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{dirty=git(['status','--porcelain','--untracked-files=no','--ignore-submodules=dirty']).stdout.length>0;worktreeState=dirty?'DIRTY':'CLEAN'}}
 const ri=rangeInfo(range),changed=zlist(ri.changedRaw),runId=fingerprintRunId||crypto.randomUUID();
 // contentHash binds the working-tree bytes of every manifest entry, so a
 // DIRTY attestation still detects later edits. Bytes are read directly, never

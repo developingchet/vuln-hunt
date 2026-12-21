@@ -245,7 +245,8 @@ the limits, binary lines, files over 32 MiB and the contents of a submodule are 
 | `A...B` | merge base of A and B to B |
 | `REF` | REF's first parent to REF; the empty tree to a root commit |
 
-A shallow clone that lacks the parent or the merge base is refused; run `git fetch --unshallow` first.
+A shallow clone that lacks the parent or the merge base is refused; run `git fetch --unshallow` first. So is
+a commit whose parent line is malformed.
 
 ### Set options
 
@@ -762,7 +763,7 @@ Static evidence is the default; discovery and verification never build, test or 
 | case-colliding paths on a case-insensitive checkout | refused |
 | a tracked `.vuln-hunt/` path, or a link in the output path | refused |
 
-The helper also turns off replacement refs, optional locks, fsmonitor and pagers, avoids external diff and
+The helper also turns off replacement refs, optional locks, fsmonitor, hooks and pagers, avoids external diff and
 textconv, blocks lazy fetches, and strips Git's repository-selection, config, diff and trace environment variables.
 It runs only a `git` found outside every enclosing repository root, including the main checkout of a linked
 worktree, so a repository directory on `PATH` (`node_modules/.bin`, direnv) is skipped. It refuses to run when it

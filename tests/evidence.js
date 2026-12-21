@@ -28,6 +28,24 @@ function rangeEvidenceTests(){
     check('range-evidence-ignores-repository-attributes',!a.binary&&!a.removedTruncated&&a.hunks[0]?.removed==='requireAuth(req)\n',()=>JSON.stringify(a));
     check('removed-line-with-nul-marks-evidence-incomplete',m.binary&&m.removedTruncated&&m.hunks[0]?.removed==='checkOrigin(req)\n'&&x.rangeEvidenceTruncated,()=>JSON.stringify(m));
   });
+  // Pathspecs also match below a directory that replaced a file of that name.
+  const body='l1\nl2\nl3\nl4\nl5\nl6\n';
+  withRepo(d=>{
+    put(d,{'z.js':body,a:`${body}requireAuth()\n`});commit(d,'base');rm(path.join(d,'z.js'));rm(path.join(d,'a'));put(d,{'a/x.js':body});commit(d,'head');
+    const f=changed(attest(d,'--range','HEAD'),'a');
+    check('file-replaced-by-a-directory-shown-as-removed',f.status==='D'&&f.hunks[0]?.removed===`${body}requireAuth()\n`,()=>JSON.stringify(f));
+  });
+  withRepo(d=>{
+    put(d,{'z/x.js':`${body}requireAuth()\n`,a:`${body}requireAuth()\n`});commit(d,'base');rm(path.join(d,'z'));rm(path.join(d,'a'));put(d,{'a/x.js':`${body}requireAuth()\n`,'b.js':body});commit(d,'head');
+    const f=changed(attest(d,'--range','HEAD'),'b.js');
+    check('renamed-file-compared-with-its-listed-source',f.oldPath==='a'&&f.hunks.length===1&&f.hunks[0].removed==='requireAuth()\n',()=>JSON.stringify(f));
+  });
+  withRepo(d=>{
+    put(d,{'a.js':'1\n','b.js':'1\n'});commit(d,'base');put(d,{'a.js':'2\n','b.js':'2\n'});commit(d,'head');
+    fs.writeFileSync(path.join(d,'.git','order'),'b.js\n');git(d,'config','diff.orderFile','.git/order');
+    const listed=attest(d,'--range','HEAD').rangeFiles.map(f=>f.path).join();
+    check('range-files-listed-in-path-order-whatever-is-configured',listed==='a.js,b.js',listed);
+  });
   withRepo(d=>{
     const name=i=>`f${String(i).padStart(3,'0')}.js`,all=text=>Object.fromEntries(Array.from({length:260},(_,i)=>[name(i),text]));
     put(d,{...all('old\n'),'z/guard.js':'guard()\n'});commit(d,'base');put(d,all('new\n'));rm(path.join(d,'z'));commit(d,'head');
@@ -49,12 +67,31 @@ function missingParentTests(){
     check('range-root-commit-compares-with-empty-tree',x.changedFiles.join()==='one.js'&&changed(x,'one.js')?.status==='A',()=>JSON.stringify(x.rangeFiles));
     // A crafted commit can hold parent lines where Git does not read them.
     const tree=git(d,'rev-parse','HEAD^{tree}'),one=git(d,'rev-parse','HEAD'),two=git(d,'rev-parse',`${git(clone,'rev-parse','HEAD')}~1`),who='t <t@test.invalid> 1700000000 +0000';
-    const craft=(before,after)=>{const oid=sh('git',['hash-object','-t','commit','-w','--stdin'],{cwd:d,input:[`tree ${tree}`,...before,`author ${who}`,`committer ${who}`,...after,'','crafted',''].join('\n')}).stdout.trim();git(d,'checkout','-q',oid);return oid};
+    const craft=(before,after)=>{const oid=sh('git',['hash-object','-t','commit','-w','--literally','--stdin'],{cwd:d,input:[`tree ${tree}`,...before,`author ${who}`,`committer ${who}`,...after,'','crafted',''].join('\n')}).stdout.trim();git(d,'checkout','-q',oid);return oid};
     craft([],[`parent ${two}`]);const stray=attest(d,'--range','HEAD');
     check('range-stray-parent-line-is-not-a-parent',stray.changedFiles.join()==='one.js'&&changed(stray,'one.js')?.status==='A',()=>JSON.stringify([stray.rangeBase,stray.rangeFiles]));
     craft([`parent ${two}`],[`parent ${one}`]);const both=attest(d,'--range','HEAD');
     check('range-base-is-the-parent-git-reads',both.rangeBase===two&&both.rangeBase===git(d,'rev-parse','HEAD^1'),()=>both.rangeBase);
+    craft([`parent ${two.toUpperCase()}`],[]);const upper=attest(d,'--range','HEAD');
+    check('range-parent-id-in-upper-case-is-the-parent',upper.rangeBase===two&&two===git(d,'rev-parse','HEAD^1'),()=>upper.rangeBase);
+    craft([`parent\t${two}`],[]);const bad=sh(process.execPath,[helper,'--range','HEAD'],{cwd:d,allow:[0,1]});
+    check('range-malformed-parent-line-refused',bad.status===1&&/malformed commit object/.test(bad.stderr),bad.stderr||'attested as a root commit');
   }finally{rm(d);rm(parent)}
+}
+
+// Settings and hooks in the scanned repository's own .git folder.
+function configuredCommandTests(){
+  const s=repo(),d=repo(),marker=path.join(d,'.git','RAN'),record=`echo ran >> "${marker.replace(/\\/g,'/')}"`;try{
+    put(s,{a:'1'});commit(s,'one');put(d,{lib:'old\n','app.js':'a\n'});commit(d,'base');
+    rm(path.join(d,'lib'));git(d,'-c','protocol.file.allow=always','submodule','--quiet','add',s.replace(/\\/g,'/'),'lib/sub');commit(d,'head');
+    git(d,'config','diff.submodule','diff');git(path.join(d,'lib','sub'),'config','diff.external',`sh -c '${record}'`);
+    const x=attest(d,'--range','HEAD');let ran=fs.existsSync(marker);git(d,'diff','HEAD~1','HEAD');
+    check('submodule-configured-diff-not-executed',!ran&&fs.existsSync(marker)&&changed(x,'lib')?.hunks[0]?.removed==='old\n',ran?'the external diff ran':()=>JSON.stringify(x.rangeFiles));
+    rm(marker);fs.mkdirSync(path.join(d,'.git','hooks'),{recursive:true});fs.writeFileSync(path.join(d,'.git','hooks','post-index-change'),`#!/bin/sh\n${record}\n`,{mode:0o755});
+    const index=path.join(d,'.git','index'),before=fs.readFileSync(index),later=new Date(Date.now()+5000);fs.utimesSync(path.join(d,'app.js'),later,later);
+    const state=attest(d).worktreeState;ran=fs.existsSync(marker);const same=before.equals(fs.readFileSync(index));git(d,'diff','--quiet','HEAD');
+    check('index-not-written-and-its-hook-not-executed',state==='CLEAN'&&!ran&&same&&fs.existsSync(marker),()=>JSON.stringify({state,ran,same}));
+  }finally{rm(d);rm(s)}
 }
 
 function submoduleTests(){
@@ -209,6 +246,6 @@ function baselineEncodingTests(){
   })}finally{rm(out)}
 }
 
-async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests();searchHiddenTests();await searchGapTests();await closingCheckTests()}
+async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();configuredCommandTests();baselineEncodingTests();await removedFileTests();searchHiddenTests();await searchGapTests();await closingCheckTests()}
 module.exports={evidenceTests};
 if(require.main===module)evidenceTests().then(()=>console.log('EVIDENCE TESTS PASSED')).catch(e=>{console.error(e.stack||e);process.exit(1)});

@@ -8,15 +8,18 @@
 - Range evidence no longer depends on the reviewed repository's `.gitattributes` or `.gitmodules`, which could
   present a source file as binary or leave out a submodule commit. Evidence that cannot be shown sets
   `rangeEvidenceTruncated`, and the result and the report name the files in `rangeEvidenceGaps`. A submodule change
-  always sets it, since submodule contents are not scanned.
+  always sets it, since submodule contents are not scanned. `diff.orderFile` no longer decides which files the cap
+  leaves out, and a file replaced by a directory of the same name keeps all its removed lines.
 - Files that `.gitignore`, `.ignore` or `.rgignore` hide from the researchers' searches are listed in the attestation
   as `searchHidden` and opened by path. A unit with such files is fully reviewed only when its receipts cite enough
   of them, so some units that were `deep-reviewed` before can now be `receipt-thin`.
 - The attestation version is 6. The workflow refuses a version 5 attestation; run the helper again after updating.
 - `--range REF` in a shallow clone that lacks REF's parent is refused with a hint to run `git fetch --unshallow`,
-  instead of presenting the whole tree as the change. A root commit still compares with the empty tree.
-- The attestation runs nothing that a submodule configures. A submodule at another commit still makes the tree
-  DIRTY; edited files inside a submodule no longer do.
+  instead of presenting the whole tree as the change. A root commit still compares with the empty tree, and a commit
+  with a malformed parent line is refused.
+- The attestation runs nothing that a submodule configures, runs no hook of the scanned repository and no longer
+  writes a refreshed index. A submodule at another commit still makes the tree DIRTY; edited files inside a submodule
+  no longer do.
 - When the closing source check gives no answer, the log and the report say so, and `sourceCheckExitCode` keeps the
   helper's exit code.
 - Candidates without a reviewable file, line or root cause are listed in the result as `discardedCandidates`.

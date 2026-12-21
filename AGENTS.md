@@ -67,7 +67,7 @@ same in `.github/workflows/test.yml`.
   repositories and linked paths, strips Git environment variables, resolves `git` from outside the scanned
   repository, refuses to run when the helper or the Node runtime sits inside it, rejects project agents
   that shadow a worker, diffs a range without the reviewed repository's attributes or submodule settings, runs
-  nothing inside a submodule, and lists the files that ignore files hide from searches.
+  no hook and nothing inside a submodule, and lists the files that ignore files hide from searches.
 - Tests create their own repositories; never point the suite or a scan at code you are not authorized to test, and never commit `.vuln-hunt/` run output, attestations or reports from a real repository.
 - Dynamic mode runs target code. Its `containment` field is the operator's assertion; see `ISOLATION.md` before changing anything that reaches execution.
 - Vulnerabilities in vuln-hunt itself are reported privately as `SECURITY.md` describes, not in issues or pull requests.
