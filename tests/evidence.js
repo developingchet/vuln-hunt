@@ -172,6 +172,18 @@ async function searchGapTests(){
   }finally{rm(d)}
 }
 
+async function closingCheckTests(){
+  const d=repo();try{
+    put(d,{'app.js':'a\n','POLICY.md':'p\n'});commit(d,'one');
+    const hunt=att=>reached(att,[],[{file:'app.js',line:1}]);let removed=false;
+    const {r,prompts,logs}=await scan(d,['--policy-doc','POLICY.md'],{policyDocs:['POLICY.md']},{'hunt:1':att=>{if(!removed)fs.rmSync(path.join(d,'POLICY.md'));removed=true;return hunt(att)}});
+    check('closing-check-the-helper-refuses-is-reported-as-unknown',r.sourceChangedDuringRun===null&&r.sourceCheckExitCode===1&&logs.some(m=>/closing source check gave no answer \(helper exit code 1\)/.test(m)),()=>JSON.stringify([r.sourceChangedDuringRun,r.sourceCheckExitCode,logs]));
+    check('reporter-told-about-an-unanswered-closing-check',/If it is null, say on the first page that it is unknown whether the source changed/.test(prompts.report)&&/"sourceCheckExitCode":1/.test(prompts.report));
+    git(d,'checkout','--','POLICY.md');const steady=await scan(d,[],{},{'hunt:1':hunt});
+    check('closing-check-confirms-unchanged-source',steady.r.sourceChangedDuringRun===false&&steady.r.sourceCheckExitCode===0);
+  }finally{rm(d)}
+}
+
 // Windows PowerShell 5.1 redirects to UTF-16.
 function baselineEncodingTests(){
   const out=temp();try{withRepo(d=>{
@@ -185,6 +197,6 @@ function baselineEncodingTests(){
   })}finally{rm(out)}
 }
 
-async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests();searchHiddenTests();await searchGapTests()}
+async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests();searchHiddenTests();await searchGapTests();await closingCheckTests()}
 module.exports={evidenceTests};
 if(require.main===module)evidenceTests().then(()=>console.log('EVIDENCE TESTS PASSED')).catch(e=>{console.error(e.stack||e);process.exit(1)});
