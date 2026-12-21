@@ -556,6 +556,7 @@ async function workflowTests(){
  ok('installer-renames-and-preserves-retired-edits')}finally{rm(home);rm(pkg)}}else console.log('installer-escapes-agent-descriptions: SKIP')
  await workflowTests();
  await require('./options.js').optionsTests();
+ await require('./evidence.js').evidenceTests();
  if(deferred.length){console.error(`FAILED: ${deferred.join(', ')}`);process.exit(1)}
  console.log('ALL TESTS PASSED');
 })().catch(e=>{console.error(e.stack||e);process.exit(1)});

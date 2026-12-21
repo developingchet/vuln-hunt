@@ -95,8 +95,8 @@ const gitExecutable=resolveGitExecutable();
 const helperPath=real(__filename),nodePath=real(process.execPath);
 if(untrusted(helperPath)||untrusted(nodePath))throw new Error('run the installed attestation helper with a Node runtime outside the target repository');
 const env={...process.env};for(const k of Object.keys(env))if(['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_COMMON_DIR','GIT_NAMESPACE','GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM','GIT_CONFIG','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM','GIT_CONFIG_NOSYSTEM','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS','GIT_QUARANTINE_PATH','GIT_SHALLOW_FILE','GIT_EXEC_PATH','GIT_EXTERNAL_DIFF','GIT_DIFF_OPTS','GIT_ATTR_NOSYSTEM','GIT_ATTR_SOURCE'].includes(k)||/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)||/^GIT_TRACE(?:_|$)/.test(k))delete env[k];Object.assign(env,{GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',PAGER:'cat',GIT_NO_LAZY_FETCH:'1',GIT_NO_REPLACE_OBJECTS:'1',NoDefaultCurrentDirectoryInExePath:'1'});
-function git(args,{input=null,allow=[0]}={}){
-  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.pager=cat',...args],{cwd,env,input,encoding:null,maxBuffer:1024*1024*256});
+function git(args,{input=null,allow=[0],extraEnv={}}={}){
+  const r=spawnSync(gitExecutable,['--no-replace-objects','--no-optional-locks','-c','core.fsmonitor=false','-c','core.pager=cat',...args],{cwd,env:{...env,...extraEnv},input,encoding:null,maxBuffer:1024*1024*256});
   if(!allow.includes(r.status)){const err=(r.stderr||Buffer.alloc(0)).toString('utf8').trim();throw new Error(`git ${args[0]} failed (${r.status}): ${err.slice(0,500)}`)}
   return r;
 }
@@ -337,20 +337,54 @@ if(priorFindings){
   }
   emitWithHash({version:3,priorRuns:prior,truncated});process.exit(0);
 }
-function mergeBase(a,b){const s=text(git(['merge-base',a,b]));if(!oid(s))throw new Error(`could not resolve merge-base for ${a} and ${b}`);return s}
-function emptyTree(){const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return s}
+const isShallow=()=>text(git(['rev-parse','--is-shallow-repository']))==='true',shallowHint=()=>isShallow()?'; this is a shallow clone, so run git fetch --unshallow and attest the range again':'';
+function mergeBase(a,b){const r=git(['merge-base',a,b],{allow:[0,1]}),s=text(r);if(r.status!==0||!oid(s))throw new Error(`could not resolve merge-base for ${a} and ${b}${shallowHint()}`);return s}
+// Git reports a commit at a shallow boundary as parentless, so the parents are
+// read from the commit object itself: only a commit that names none is a root,
+// and one whose parent was never fetched cannot be compared with anything. As
+// in Git, the parents are the unbroken run of parent lines right after the
+// tree line; a parent line anywhere else in the header means nothing.
+function firstParent(commit,spec){
+  const lines=git(['cat-file','commit',commit]).stdout.toString('latin1').split('\n'),id=`[0-9a-f]{${commit.length}}`,parentLine=new RegExp(`^parent (${id})$`),parents=[];
+  if(!new RegExp(`^tree ${id}$`).test(lines[0]))throw new Error(`malformed commit object: ${commit}`);
+  for(let i=1,m;(m=parentLine.exec(lines[i]));i++)parents.push(m[1]);
+  if(!parents.length)return emptyTree();
+  if(git(['cat-file','-e',`${parents[0]}^{commit}`],{allow:[0,1,128]}).status!==0)throw new Error(`the parent of ${spec}, ${parents[0]}, is missing from this clone, so the change cannot be determined${shallowHint()}`);
+  return parents[0];
+}
+let emptyTreeOid=null;
+function emptyTree(){if(emptyTreeOid)return emptyTreeOid;const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return emptyTreeOid=s}
 // Research workers have no shell, so range mode carries the change itself:
 // per-file status, modes and hunk coordinates, plus removed lines, which the
 // checked-out head cannot show. Added lines are read from the head checkout.
-const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144;
+// The change under review also supplies .gitattributes and .gitmodules, which
+// can declare a source file binary or a submodule ignored. Range diffs
+// therefore read attributes from the empty tree, treat every file as text and
+// compare submodule commits whatever ignore setting names them. Whatever still
+// cannot be shown sets rangeEvidenceTruncated.
+const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144,DIFF_BLOB_CAP=33554432;
+const rangeDiff=(options,base,head,paths=[])=>git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout;
+// Control characters no source line needs; a removed line holding one is
+// binary data and is left out of the evidence.
+const BINARY_LINE=/[\0-\x08\x0e-\x1a]/;
+function blobSizes(oids){
+  const want=[...new Set(oids)].filter(o=>!/^0+$/.test(o)),sizes=new Map();if(!want.length)return sizes;
+  for(const line of git(['cat-file','--batch-check=%(objectname) %(objectsize)'],{input:Buffer.from(want.join('\n')+'\n')}).stdout.toString('utf8').split('\n')){const m=/^([0-9a-f]+) (\d+)$/.exec(line);if(m)sizes.set(m[1],Number(m[2]))}
+  return sizes;
+}
 function rangeFiles(base,head){
-  const raw=zlist(git(['diff','--raw','-z','-M','--no-abbrev','--no-color','--no-ext-diff','--no-textconv',base,head,'--']).stdout),entries=[];
-  for(let i=0;i<raw.length;){const m=/^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');const two=m[3]==='R'||m[3]==='C';entries.push({status:m[3],oldMode:m[1],newMode:m[2],oldPath:two?raw[i+1]:null,path:two?raw[i+2]:raw[i+1]});i+=two?3:2}
+  const raw=zlist(rangeDiff(['--raw','-z','-M','--no-abbrev'],base,head)),entries=[];
+  for(let i=0;i<raw.length;){const m=/^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*$/.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');const two=m[5]==='R'||m[5]==='C';entries.push({oldOid:m[3],newOid:m[4],status:m[5],oldMode:m[1],newMode:m[2],oldPath:two?raw[i+1]:null,path:two?raw[i+2]:raw[i+1]});i+=two?3:2}
+  // Nothing but this evidence shows a removed file, so removed files are the
+  // last ones the file cap drops.
+  if(entries.length>RANGE_FILE_CAP)entries.sort((a,b)=>(b.status==='D')-(a.status==='D'));
+  const kept=entries.slice(0,RANGE_FILE_CAP),sizes=blobSizes(kept.filter(e=>e.oldMode!=='160000'&&e.newMode!=='160000').flatMap(e=>[e.oldOid,e.newOid]));
   let budget=REMOVED_TOTAL_CAP,evidenceTruncated=false;
-  const files=entries.slice(0,RANGE_FILE_CAP).map(e=>{
+  const files=kept.map(({oldOid,newOid,...e})=>{
     const f={...e,binary:false,submodule:e.oldMode==='160000'||e.newMode==='160000',hunks:[],removedTruncated:false};
-    if(f.submodule)return f;
-    const r=git(['--literal-pathspecs','diff','-U0','-M','--no-color','--no-ext-diff','--no-textconv',base,head,'--',...(e.oldPath?[e.oldPath]:[]),e.path]).stdout.toString('utf8');
+    if(f.submodule){evidenceTruncated=true;return f}
+    if(Math.max(sizes.get(oldOid)||0,sizes.get(newOid)||0)>DIFF_BLOB_CAP){f.removedTruncated=evidenceTruncated=true;return f}
+    const r=rangeDiff(['-U0','--inter-hunk-context=0','--text','-M'],base,head,[...(e.oldPath?[e.oldPath]:[]),e.path]).toString('utf8');
     let hunk=null,used=0;
     for(const line of r.split('\n')){
       // A type change prints two diffs for one path; the second one's ---
@@ -358,9 +392,12 @@ function rangeFiles(base,head){
       if(line.startsWith('diff --git ')){hunk=null;continue}
       const h=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if(h){hunk={oldStart:+h[1],oldLines:h[2]===undefined?1:+h[2],newStart:+h[3],newLines:h[4]===undefined?1:+h[4],removed:''};f.hunks.push(hunk);continue}
-      if(!hunk){if(/^Binary files /.test(line))f.binary=true;continue}
+      if(!hunk)continue;
+      if(BINARY_LINE.test(line)){f.binary=true;if(line.startsWith('-'))f.removedTruncated=true;continue}
       if(line.startsWith('-')){const add=line.slice(1)+'\n';if(used+add.length>REMOVED_FILE_CAP||add.length>budget){f.removedTruncated=true;continue}hunk.removed+=add;used+=add.length;budget-=add.length}
     }
+    // Contents that differ without a hunk are a change this evidence misses.
+    if(!f.hunks.length&&oldOid!==newOid&&(sizes.get(oldOid)||sizes.get(newOid)))f.removedTruncated=true;
     if(f.removedTruncated)evidenceTruncated=true;
     return f;
   });
@@ -371,9 +408,9 @@ function rangeInfo(spec){
   let base,head;const parts=rangeParts(spec);
   if(parts?.symmetric){const ra=rev(parts.a),rb=rev(parts.b);base=mergeBase(ra,rb);head=rb}
   else if(parts){base=rev(parts.a);head=rev(parts.b)}
-  else {head=rev(spec);const p=git(['rev-parse','--verify',`${spec}^1^{commit}`],{allow:[0,128]});base=p.status===0?text(p):emptyTree()}
+  else {head=rev(spec);base=firstParent(head,spec)}
   // --no-renames lists both sides of a rename whatever diff.renames says.
-  const changedRaw=git(['diff','--name-only','-z','--no-renames','--no-ext-diff','--no-textconv',base,head,'--']).stdout;
+  const changedRaw=rangeDiff(['--name-only','-z','--no-renames'],base,head);
   return{range:spec,rangeBase:base,rangeHead:head,changedRaw,...rangeFiles(base,head)};
 }
 function stageSpecial(){
@@ -460,8 +497,11 @@ const unsafePaths=manifest.filter(p=>!safeRel(p)),untracked=zlist(git(['ls-files
 const hiddenEntries=zlist(git(['ls-files','-v','-z']).stdout).filter(e=>/^(?:[a-z]|S) /.test(e)).map(e=>e.slice(2));
 if(hiddenEntries.length){const msg=`index entries marked assume-unchanged or skip-worktree hide working-tree edits from Git (${hiddenEntries.slice(0,5).join(', ')}${hiddenEntries.length>5?', ...':''}); clear them with git update-index --no-assume-unchanged --no-skip-worktree, or disable sparse checkout`;if(range)throw new Error(`${msg} before range attestation`);process.stderr.write(`warning: ${msg}. The worktree is attested as DIRTY.\n`)}
 let worktreeState,dirty;
+// Asking whether a submodule's own files changed would run Git inside it, under
+// that submodule's configuration and content filters. Both comparisons look
+// only at which commit it has checked out, whatever .gitmodules says to ignore.
 if(partialClone){worktreeState='UNKNOWN_PARTIAL';dirty=false}
-else {const staged=git(['diff-index','--cached','--quiet','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{const unstaged=git(['diff','--quiet','--no-ext-diff','--no-textconv','HEAD','--'],{allow:[0,1]});worktreeState=unstaged.status===1?'DIRTY':'CLEAN';dirty=unstaged.status===1}}
+else {const staged=git(['diff-index','--cached','--quiet','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});if(staged.status===1||untracked.length>0||deletedTracked.length>0||hiddenEntries.length>0){worktreeState='DIRTY';dirty=true}else if(filters.customFiltersCount>0){worktreeState='UNKNOWN_FILTERS';dirty=false}else{const unstaged=git(['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=dirty','HEAD','--'],{allow:[0,1]});worktreeState=unstaged.status===1?'DIRTY':'CLEAN';dirty=unstaged.status===1}}
 const ri=rangeInfo(range),changed=zlist(ri.changedRaw),runId=fingerprintRunId||crypto.randomUUID();
 // contentHash binds the working-tree bytes of every manifest entry, so a
 // DIRTY attestation still detects later edits. Bytes are read directly, never
@@ -500,7 +540,7 @@ for(const p of policyDocArgs){
   policyDocEntries.push({path:p,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
 }
 if(new Set(policyDocEntries.map(d=>policyFold(d.path))).size!==policyDocEntries.length)throw new Error('--policy-doc names the same document twice');
-const out={version:5,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:text(git(['rev-parse','--is-shallow-repository']))==='true',partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
+const out={version:5,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:isShallow(),partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
 // Every field that describes repository state. stateHash summarizes them so
 // the workflow can compare a short --fingerprint line instead of the whole
 // attestation.

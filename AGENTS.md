@@ -13,7 +13,7 @@ vuln-hunt is a Claude Code plugin: a dynamic workflow (`vuln-hunt.js`) that spli
 | `agents/*.md`, `vuln-hunt-agents.json` | The three worker agents, as plugin agents and as the JSON the launcher and `Install-VulnHunt.ps1` use. |
 | `skills/{scan,options,helpers}/SKILL.md` | The plugin's skills. |
 | `*.ps1` | Windows wrappers: manual installer, prerequisite check, attestation and postflight. |
-| `tests/run.js`, `tests/options.js` | The regression suite. |
+| `tests/run.js`, `tests/options.js`, `tests/evidence.js` | The regression suite. |
 | `.claude-plugin/` | Plugin manifest, marketplace entry and icon. |
 
 ## Setup and checks
@@ -52,7 +52,7 @@ same in `.github/workflows/test.yml`.
   `allowed-tools` (those patterns contain spaces). Keep them; they carry the scan's command guards. The Agent
   Skills reference validator, `skills-ref validate`, accepts `options` and the list form of `allowed-tools`,
   and rejects `helpers` and `scan` only for those vendor fields, so those two failures are expected.
-- Add a test to `tests/run.js` or `tests/options.js` for every behaviour change. User-visible changes get a
+- Add a test to `tests/run.js`, `tests/options.js` or `tests/evidence.js` for every behaviour change. User-visible changes get a
   line under the heading for the next version in `CHANGELOG.md` (`## <version> - <date>`), adding that
   heading if absent; docs and community-file-only changes are exempt. Releases raise `version` in
   `.claude-plugin/plugin.json`, and the release workflow refuses a tag that does not match it or a version
