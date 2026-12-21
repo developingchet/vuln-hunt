@@ -39,7 +39,11 @@ In scope:
 - a scanned repository making a research worker run commands, write files or reach the network despite its tool restrictions
 - the attestation helper, wrappers or installer executing a `git`, `node` or `claude` binary from inside the scanned repository
 - the reporter writing outside `.vuln-hunt/runs/<runId>/`, or following a link or reparse point out of it
+- the attestation helper running a command that the scanned repository or one of its submodules configures, such as a
+  content filter
 - strict provenance accepting a stale or altered attestation
+- repository content keeping a changed path, or a file that searches cannot see, out of the attestation without the
+  attestation marking it
 
 Out of scope:
 - false positives or missed vulnerabilities in scan results (report these as public bug reports; see [CONTRIBUTING.md](CONTRIBUTING.md))

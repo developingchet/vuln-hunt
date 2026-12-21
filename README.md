@@ -49,8 +49,10 @@ vuln-hunt answers both:
 - **Findings are verified independently.** Each candidate goes to separate verifiers that check reachability,
   impact and existing defenses on their own, each with citations. Only a candidate the panel confirms is
   reported as a finding.
-- **Repository text cannot steer the scan.** Research agents can only read and search files. They cannot run
-  commands, write files, reach the network or call MCP tools, whatever a file in the repository tells them.
+- **Repository text cannot give a research agent more tools.** Research agents can only read and search files. They
+  cannot run commands, write files, reach the network or call MCP tools, whatever a file in the repository tells
+  them. Such text can still mislead a model's judgement, and the agent that writes the report has a shell and
+  receives text derived from the scanned code, so [isolate the session](#isolation) for code you do not trust.
 
 It carries no fixed vulnerability checklist. The researchers derive hypotheses from the target's own code: its
 trust boundaries, state, ownership, dangerous operations and invariants.
@@ -85,7 +87,7 @@ flowchart TD
    attestation. A tree edited, pulled or switched since step 1 stops the scan. After the report, the check runs
    once more, and a tree that changed during the scan is flagged in the result.
 3. **Recon.** A researcher builds a threat model of the repository and assigns every unit to a hunter portfolio
-   or skips it with a reason.
+   or skips it with a reason. In a change review, a unit that holds part of the change is never skipped.
 4. **Hunt.** Up to six hunters work in parallel, each on its portfolio, and return candidate root causes with
    `file:line` citations and a coverage receipt for each unit. A salvage pass revisits high-risk units a hunter
    did not reach, and a sweep looks for bugs that cross portfolio boundaries.
@@ -231,11 +233,19 @@ attestation, and read added lines from the checkout. The change evidence (up to 
 lines per file, 256 KiB overall) is embedded in the generated run script, so its size costs no conversation
 context; for very large changes, review smaller ranges to keep the workflow's own argument handling small.
 
+A removed file is reviewed too: its removed lines go to the hunter of the nearest work unit, and findings and
+citations may name it, with the line numbers of the old version. The evidence does not depend on the change's own
+`.gitattributes` or `.gitmodules`: every file is compared as text and every submodule commit is listed. Lines past
+the limits, binary lines, files over 32 MiB and the contents of a submodule are not shown; the result then sets
+`rangeFilesTruncated` or `rangeEvidenceTruncated`, and the report names the files in `rangeEvidenceGaps`.
+
 | Range | Reviewed change |
 |---|---|
 | `A..B` | tree A to tree B |
 | `A...B` | merge base of A and B to B |
 | `REF` | REF's first parent to REF; the empty tree to a root commit |
+
+A shallow clone that lacks the parent or the merge base is refused; run `git fetch --unshallow` first.
 
 ### Set options
 
@@ -338,7 +348,7 @@ flowchart LR
 | `skills/scan`, `skills/options`, `skills/helpers` | The three skills. |
 | `vuln-hunt-launch.js` | Starts Claude Code with session-level workers, user settings only and no MCP servers. |
 | `*.ps1` | Windows wrappers: manual installer, prerequisite check, attestation and postflight. |
-| `tests/run.js` | Regression suite, run on Windows and Ubuntu in CI. |
+| `tests/*.js` | Regression suite, started by `tests/run.js` and run on Windows and Ubuntu in CI. |
 
 The workflow is plain JavaScript run by Claude Code's workflow runtime. Every model call goes through a worker
 agent with a fixed tool list and without `CLAUDE.md`
@@ -508,18 +518,36 @@ It records:
   filters
 - tracked symlinks, submodules and deleted files; index entries marked assume-unchanged or skip-worktree make
   the tree DIRTY
+- `searchHidden`: per unit, the listed files that a search cannot see (see [Files hidden from
+  searches](#files-hidden-from-searches))
 - sparse, shallow and partial-clone state, Git filters, grafts and object alternates
 - case collisions, LFS pointers and the safety of the output path
 - each policy document named with `--policy-doc`, hashed over its bytes and bound into `stateHash`
 - for a change review: the endpoints, the changed files and, per file, its status, modes, rename source, hunk
-  coordinates and removed lines (up to 256 files, 16 KiB per file and 256 KiB overall)
+  coordinates and removed lines (up to 256 files, 16 KiB per file and 256 KiB overall), and whether any of it could
+  not be shown
 - `stateHash` over all of it, and the `helperPath` and `nodePath` the freshness check runs again
 
 Units use bytewise UTF-8 order, so Windows and Linux split the same paths the same way.
 
 The attestation is not signed; anyone can edit JSON. It is an independently computed record, meant to go
-straight from the helper to the workflow, which recomputes `stateHash` and refuses any mismatch. Version 5 adds
-`policyDocs`; the workflow refuses a version-4 attestation, so regenerate it after a plugin update.
+straight from the helper to the workflow, which recomputes `stateHash` and refuses any mismatch. Version 6 adds
+`searchHidden`; the workflow refuses a version-5 attestation, so regenerate it after a plugin update.
+
+### Files hidden from searches
+
+The file list holds every tracked file, but Claude Code's Grep follows `.gitignore`, `.ignore`, `.rgignore` and
+local ignore settings even for tracked files, and leaves out version-control folders such as `.svn`. A search from a
+directory then finds nothing in such a file, and an ignore file committed to the repository can cause that on
+purpose. The helper lists these files per unit in `searchHidden`, up to 64 names each with the full count. Git
+evaluates the patterns; an ignore file that is a link, is over 1 MiB, or holds a line that ripgrep reads more widely
+than Git (braces, trailing tabs, unusual bracket expressions) counts as hiding everything below it.
+
+Every research prompt names the files and asks for them to be opened by path, which works whatever the ignore files
+say. A unit with hidden source counts as fully reviewed only when its receipts cite enough of those files, on the
+same scale as the unit itself; otherwise it is `receipt-thin`. Empty and binary files need no receipt. Ignore files
+in the directories above the repository root are not examined, and Grep also reports no match in a file that holds a
+NUL byte, which the researchers are told.
 
 ### Freshness and postflight
 
@@ -528,7 +556,10 @@ repeating the attested `--policy-doc` list. The helper recomputes the attestatio
 The workflow refuses the run unless the root, `HEAD`, worktree state, file list, content and state hashes all
 match and `.vuln-hunt/runs/<runId>` does not exist yet. Before the report is written, the same fingerprint runs
 once more; if the source state no longer matches, the result and the report carry `sourceChangedDuringRun: true`
-prominently instead of silently presenting stale citations. Neither check can stop a concurrent writer during the run; use a
+prominently instead of silently presenting stale citations. A check that gives no answer leaves the value `null`,
+and the report says that a change could not be ruled out. `sourceCheckExitCode` holds the helper's exit code; the
+helper refuses some changed trees, such as one whose policy document was deleted, so a non-zero code can itself
+mean a change. Neither check can stop a concurrent writer during the run; use a
 disposable clone or worktree for measured runs.
 
 To confirm nothing changed during a run by hand, save the attestation outside the repository and compare
@@ -567,7 +598,7 @@ Severity follows the boundary a contradicted claim describes, not the mere fact 
 | State | Meaning |
 |---|---|
 | `deep-reviewed` | its hunter reported it reached, cited lines inside it, and the receipts are enough for its size |
-| `receipt-thin` | reached with citations, but fewer distinct ones than the unit needs (up to 8, scaled from one per 25 files); salvage revisits it when salvage is on and the unit's risk is at or above `salvageRisk` |
+| `receipt-thin` | reached with citations, but fewer distinct ones than the unit needs (up to 8, scaled from one per 25 files), or too few of them cite the unit's files that searches cannot see; salvage revisits it when salvage is on and the unit's risk is at or above `salvageRisk` |
 | `receipt-missing` | reported reached without a valid citation inside it, or all receipts failed mechanical validation |
 | `not-reached` | its hunter reported it was not reached, with a reason |
 | `coverage-conflict` | reported both reached and not reached |
@@ -580,7 +611,8 @@ Severity follows the boundary a contradicted claim describes, not the mere fact 
 After the panels, every researcher and verifier citation is checked mechanically with
 `--validate-citations`, and an adjudicator's citations are checked the same way before its vote counts: the
 file must be in the live manifest (in any letter case on a case-insensitive checkout), a regular file reached
-without a symlink or junction anywhere on its path, and the line must exist. Citations travel to the helper
+without a symlink or junction anywhere on its path, and the line must exist. In a change review, a citation to a
+file the range removed is checked against the version the range starts from. Citations travel to the helper
 base64-encoded, in batches of at most about 6 KB of JSON, so no file name text appears in the command the
 mechanic runs and each command stays well inside the Windows command-line limit. The helper's output names
 citations by index only and carries a hash of the input it received and a `resultHash` over the rest of the
@@ -702,7 +734,9 @@ flowchart TD
 
 Citations are `{file, line, endLine?}`. Absolute, `./`-prefixed, backslash, Git Bash (`/d/...`) and WSL
 (`/mnt/d/...`) forms of a path inside the repository are made repository-relative first, case-insensitively on a
-case-insensitive checkout. A citation outside the file list does not count and is kept in `invalidCitations`.
+case-insensitive checkout. A citation outside the file list and the reviewed change does not count and is kept in
+`invalidCitations`. A candidate that names no such file, no line or no root cause never reaches a panel; the result
+and the report list it under `discardedCandidates` with the reason.
 
 Static evidence is the default; discovery and verification never build, test or run the target. Findings are
 `STATICALLY_VERIFIED` or, with dynamic mode, `EXECUTION_REPRODUCED`.
@@ -718,7 +752,8 @@ Static evidence is the default; discovery and verification never build, test or 
 | LFS pointer placeholders | refused; a scan that is not strict may accept them with `allowLfsPointers` |
 | custom clean, smudge or process filters | worktree state `UNKNOWN_FILTERS`, never clean |
 | `info/grafts` | refused for strict scans and change reviews |
-| submodules | a boundary; their contents are not scanned |
+| shallow clone | accepted; refused for a change review whose base commit was not fetched |
+| submodules | a boundary; their contents are not scanned, and no Git command runs inside them. A submodule at another commit makes the tree DIRTY, edited files inside one do not |
 | tracked symlinks | not followed |
 | untracked nested Git repositories, non-UTF-8 or control-character paths, untracked worktree symlinks | every attested scan is refused, because researchers could read outside the attested content |
 | case-colliding paths on a case-insensitive checkout | refused |
@@ -750,7 +785,7 @@ returns `structuredResult`.
 
 What the workflow returns is deliberately small: the run identity, report paths, verified/rejected/unresolved
 counts by category, the coverage summary, saturation, reconciliation counts, the report-validation verdict and
-`sourceChangedDuringRun`, plus a per-candidate and per-unit ledger of statuses. Ballots, receipts and vote text
+`sourceChangedDuringRun`, plus discarded candidates and a per-candidate and per-unit ledger of statuses. Ballots, receipts and vote text
 live in the report artifacts, not in the conversation. After the reporter claims the files are written, the
 helper's `--validate-report` checks them mechanically — files present, JSONL parseable, every verified finding
 present once with this run's `findingId`, `relation` and evidence level, and every unit with its ledger status —
@@ -815,7 +850,8 @@ claude plugin validate --strict .
 ```
 
 The suite covers the helper's Git and runtime checks, executable and environment poisoning, dirty-tree and
-index-flag detection, freshness and postflight drift, range parsing and evidence, `--emit-run` transport and its
+index-flag detection, freshness and postflight drift, range parsing and evidence, removed files, submodules, files
+hidden from searches, `--emit-run` transport and its
 ordering guarantees, the citation, report and prior-finding validation modes, policy-document binding, citation
 handling, option validation, argument resolution for `/vuln-hunt:scan` and its agreement with the workflow's own
 option checks, the concurrency gate, ledger and recovery behavior, worker routing and fallback,
