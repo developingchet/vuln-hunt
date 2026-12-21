@@ -22,7 +22,7 @@ for(let i=0;i<argv.length;i++){
   else if(argv[i]==='--prior-findings'){priorFindings=true}
   else if(argv[i]==='--input-base64'){inputBase64=true}
   else if(argv[i]==='--exclude-run'){if(i+1>=argv.length||!RUN_ID_RE.test(argv[i+1]))throw new Error('--exclude-run requires a runId');priorFindingsExclude=argv[++i]}
-  else if(argv[i]==='--help'){console.log('Usage: node vuln-hunt-attest.js [--self-test] [--range <ref|A..B|A...B>] [--policy-doc <path>]... [--emit-run] [--compare <before-attestation.json> | --fingerprint <runId>] [--check-output-ignore-tracked]\nStandalone mechanical modes (from the repository root): [--input-base64] [--validate-citations <citations.json>] [--validate-report <runId> <expect.json>] [--prior-findings [--exclude-run <runId>]]');process.exit(0)}
+  else if(argv[i]==='--help'){console.log('Usage: node vuln-hunt-attest.js [--self-test] [--range <ref|A..B|A...B>] [--policy-doc <path>]... [--emit-run] [--compare <before-attestation.json> | --fingerprint <runId>] [--check-output-ignore-tracked]\nStandalone mechanical modes (from the repository root): [--input-base64] [--validate-citations <citations.json> [--range <range>]] [--validate-report <runId> <expect.json>] [--prior-findings [--exclude-run <runId>]]');process.exit(0)}
   else throw new Error(`Unknown argument: ${argv[i]}`);
 }
 if(comparePath&&fingerprintRunId)throw new Error('--compare and --fingerprint are mutually exclusive');
@@ -233,18 +233,26 @@ if(validateCitationsPath){
   const ignoreCase=boolConfig('core.ignoreCase'),folded=new Map();
   if(ignoreCase)for(const p of manifest){const k=p.toLowerCase();folded.set(k,folded.has(k)&&folded.get(k)!==p?null:p)}
   const special=stageSpecial(),linkSet=new Set([...special.trackedSymlinks,...special.submodules]);
+  // A path the range removed has no line in the checkout, so a citation to one
+  // is checked against the version the range starts from.
+  const removed=new Map(),removedKey=p=>ignoreCase?p.toLowerCase():p;
+  if(range){const {base,head}=rangeEndpoints(range),raw=zlist(rangeDiff(['--raw','-z','--no-renames','--no-abbrev','--diff-filter=D'],base,head));for(let i=0;i+1<raw.length;i+=2){const m=/^:(\d{6}) \d{6} ([0-9a-f]+) /.exec(raw[i]);if(!m)throw new Error('unexpected git diff --raw output');removed.set(removedKey(raw[i+1]),{regular:m[1].startsWith('100'),oid:m[2]})}}
   const invalid=[],fileLines=new Map();
   const bad=(index,reason)=>({index,reason});
+  const lineCount=b=>{let n=0;for(let i=b.indexOf(10);i>=0;i=b.indexOf(10,i+1))n++;return b.length===0||b[b.length-1]===10?n:n+1};
   const countLines=fd=>{const buf=Buffer.alloc(1<<20);let n=0,bytes=0,last=-1;for(let r;(r=fs.readSync(fd,buf,0,buf.length,null))>0;){bytes+=r;last=buf[r-1];for(let i=0;i<r;i++)if(buf[i]===10)n++}return bytes===0?0:last===10?n:n+1};
   input.forEach((c,index)=>{
     if(!safeRel(c.file)){invalid.push(bad(index,'path is absolute, backslashed, or contains .. or a control character'));return}
     let target=manifestSet.has(c.file)?c.file:undefined;
     if(target===undefined&&ignoreCase){const hit=folded.get(c.file.toLowerCase());if(hit===null){invalid.push(bad(index,'ambiguous letter case: several manifest paths match'));return}target=hit}
-    if(target===undefined){invalid.push(bad(index,'not in the live manifest'));return}
+    const old=target===undefined?removed.get(removedKey(c.file)):undefined;
+    if(target===undefined&&!old){invalid.push(bad(index,'not in the live manifest'));return}
+    if(old)target=`${old.oid}:removed`;
     if(linkSet.has(target)){invalid.push(bad(index,'not a regular file (symlink, submodule or directory)'));return}
     if(!fileLines.has(target)){
       let lines=null,reason=null,fd=null;
-      try{fd=openRepoFile(target);lines=countLines(fd)}catch(e){reason=openFailure(e)||'unreadable'}finally{if(fd!==null)fs.closeSync(fd)}
+      if(old){if(old.regular)lines=lineCount(git(['cat-file','blob',old.oid]).stdout);else reason='not a regular file (symlink, submodule or directory)'}
+      else try{fd=openRepoFile(target);lines=countLines(fd)}catch(e){reason=openFailure(e)||'unreadable'}finally{if(fd!==null)fs.closeSync(fd)}
       fileLines.set(target,{lines,reason});
     }
     const {lines,reason}=fileLines.get(target);
@@ -340,7 +348,8 @@ if(priorFindings){
   }
   emitWithHash({version:3,priorRuns:prior,truncated});process.exit(0);
 }
-const isShallow=()=>text(git(['rev-parse','--is-shallow-repository']))==='true',shallowHint=()=>isShallow()?'; this is a shallow clone, so run git fetch --unshallow and attest the range again':'';
+function isShallow(){return text(git(['rev-parse','--is-shallow-repository']))==='true'}
+function shallowHint(){return isShallow()?'; this is a shallow clone, so run git fetch --unshallow and attest the range again':''}
 function mergeBase(a,b){const r=git(['merge-base',a,b],{allow:[0,1]}),s=text(r);if(r.status!==0||!oid(s))throw new Error(`could not resolve merge-base for ${a} and ${b}${shallowHint()}`);return s}
 // Git reports a commit at a shallow boundary as parentless, so the parents are
 // read from the commit object itself: only a commit that names none is a root,
@@ -355,8 +364,7 @@ function firstParent(commit,spec){
   if(git(['cat-file','-e',`${parents[0]}^{commit}`],{allow:[0,1,128]}).status!==0)throw new Error(`the parent of ${spec}, ${parents[0]}, is missing from this clone, so the change cannot be determined${shallowHint()}`);
   return parents[0];
 }
-let emptyTreeOid=null;
-function emptyTree(){if(emptyTreeOid)return emptyTreeOid;const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return emptyTreeOid=s}
+function emptyTree(){if(emptyTree.oid)return emptyTree.oid;const s=text(git(['hash-object','-t','tree','--stdin'],{input:Buffer.alloc(0)}));if(!oid(s))throw new Error('could not hash empty tree');return emptyTree.oid=s}
 // Research workers have no shell, so range mode carries the change itself:
 // per-file status, modes and hunk coordinates, plus removed lines, which the
 // checked-out head cannot show. Added lines are read from the head checkout.
@@ -366,7 +374,7 @@ function emptyTree(){if(emptyTreeOid)return emptyTreeOid;const s=text(git(['hash
 // compare submodule commits whatever ignore setting names them. Whatever still
 // cannot be shown sets rangeEvidenceTruncated.
 const RANGE_FILE_CAP=256,REMOVED_FILE_CAP=16384,REMOVED_TOTAL_CAP=262144,DIFF_BLOB_CAP=33554432;
-const rangeDiff=(options,base,head,paths=[])=>git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout;
+function rangeDiff(options,base,head,paths=[]){return git(['--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--ignore-submodules=none',...options,base,head,'--',...paths],{extraEnv:{GIT_ATTR_SOURCE:emptyTree()}}).stdout}
 // Control characters no source line needs; a removed line holding one is
 // binary data and is left out of the evidence.
 const BINARY_LINE=/[\0-\x08\x0e-\x1a]/;
@@ -406,12 +414,16 @@ function rangeFiles(base,head){
   });
   return{rangeFiles:files,rangeFilesTruncated:entries.length>files.length,rangeEvidenceTruncated:evidenceTruncated};
 }
-function rangeInfo(spec){
-  if(!spec)return{range:null,rangeBase:'',rangeHead:'',changedRaw:Buffer.alloc(0),rangeFiles:[],rangeFilesTruncated:false,rangeEvidenceTruncated:false};
+function rangeEndpoints(spec){
   let base,head;const parts=rangeParts(spec);
   if(parts?.symmetric){const ra=rev(parts.a),rb=rev(parts.b);base=mergeBase(ra,rb);head=rb}
   else if(parts){base=rev(parts.a);head=rev(parts.b)}
   else {head=rev(spec);base=firstParent(head,spec)}
+  return{base,head};
+}
+function rangeInfo(spec){
+  if(!spec)return{range:null,rangeBase:'',rangeHead:'',changedRaw:Buffer.alloc(0),rangeFiles:[],rangeFilesTruncated:false,rangeEvidenceTruncated:false};
+  const {base,head}=rangeEndpoints(spec);
   // --no-renames lists both sides of a rename whatever diff.renames says.
   const changedRaw=rangeDiff(['--name-only','-z','--no-renames'],base,head);
   return{range:spec,rangeBase:base,rangeHead:head,changedRaw,...rangeFiles(base,head)};

@@ -4,7 +4,7 @@
 // Run by tests/run.js; also runnable on its own.
 const fs=require('fs'),os=require('os'),path=require('path');
 const {spawnSync}=require('child_process');
-const root=path.resolve(__dirname,'..'),helper=path.join(root,'vuln-hunt-attest.js');
+const root=path.resolve(__dirname,'..'),helper=path.join(root,'vuln-hunt-attest.js'),workflow=path.join(root,'vuln-hunt.js');
 
 function check(name,cond,detail){if(!cond)throw new Error(`${name}: ${typeof detail==='function'?detail():detail??''}`);console.log(`${name}: PASS`)}
 function sh(cmd,args,{cwd,input,allow=[0]}={}){const r=spawnSync(cmd,args,{cwd,input,encoding:'utf8',maxBuffer:256*1024*1024});if(!allow.includes(r.status))throw new Error(`${cmd} ${args.join(' ')} failed (${r.status}): ${(r.stderr||'').slice(0,1000)}`);return r}
@@ -77,6 +77,58 @@ function submoduleTests(){
   }finally{rm(d);rm(s)}
 }
 
+// Runs the workflow over a real repository: the helper answers the mechanical
+// stages, and replies holds the research agents' answers by label.
+const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+const settle=f=>Promise.resolve().then(f).catch(()=>null),parallel=ts=>Promise.all(ts.map(settle)),pipeline=(xs,f)=>Promise.all(xs.map(x=>settle(()=>f(x))));
+async function scan(d,helperArgs,options,replies){
+  const body=new AsyncFunction('args','agent','parallel','pipeline','phase','log',fs.readFileSync(workflow,'utf8').replace(/^export const meta=.*?\};\s*/s,''));
+  const run=(args,input)=>{const r=spawnSync(process.execPath,[helper,...args],{cwd:d,input,encoding:'utf8'});return{exitCode:r.status,stdout:r.stdout}};
+  const att=attest(d,...helperArgs),prompts={},logs=[],inputs=temp();
+  const agent=async(p,o)=>{
+    prompts[o.label]=p;
+    if(replies[o.label])return replies[o.label](att,p);
+    if(/^(final-)?freshness$/.test(o.label))return run(['--fingerprint',att.runId,...helperArgs]);
+    if(o.label==='prior-findings')return run(['--prior-findings']);
+    if(o.label.startsWith('validate:citations')){
+      const file=path.join(inputs,'in.b64'),m=/<<'VULN_HUNT_INPUT'\n(.*)\nVULN_HUNT_INPUT\n.*--validate-citations "\$f"(?: --range '([^']+)')?;/.exec(p);
+      fs.writeFileSync(file,m[1]);return run(['--input-base64','--validate-citations',file,...(m[2]?['--range',m[2]]:[])]);
+    }
+    if(o.label==='recon')return{threat:'t',portfolios:[{name:'P',unitIds:att.units.map(u=>u.id),risk:'high',lens:'l'}],skipped:[]};
+    if(o.label==='report')return{written:false,reason:'no reporter in this test'};
+    return null;
+  };
+  try{const r=await body({strictProvenance:true,attestation:att,sweep:false,salvage:false,...options},agent,parallel,pipeline,()=>{},m=>logs.push(m));if(r.error)throw new Error(`workflow: ${r.error}`);return{att,r,prompts,logs}}finally{rm(inputs)}
+}
+const candidate=(file,line,rootKey='k')=>({rootKey,title:'t',file,line,symbol:'s',mechanism:'m',attacker:'a',impact:'i',evidence:'e'});
+const reached=(att,findings,cites)=>({findings,reached:att.units.map(u=>u.id),notReached:[],receipts:att.units.map(u=>({unitId:u.id,evidence:cites}))});
+const confirm=(...citations)=>()=>({verdict:'TRUE_POSITIVE',reason:'r',source:'s',sink:'s',path:'p',defenses:'d',gain:'g',severity:'high',citations});
+const panel=reply=>Object.fromEntries(['REACHABILITY','IMPACT','DEFENSES'].map(s=>[`panel:C0001:${s}`,reply]));
+
+async function removedFileTests(){
+  const d=repo();try{
+    put(d,{'guard.js':'// guard\nmodule.exports=q=>{ allowOnly(q) }\n','app.js':'a\nb\n','lib/x.js':'x\n'});commit(d,'base');
+    fs.rmSync(path.join(d,'guard.js'));put(d,{'app.js':'a\nc\n'});commit(d,'head');
+    const cites=[{file:'app.js',line:1}];
+    const {r,prompts}=await scan(d,['--range','HEAD'],{range:'HEAD'},{'hunt:1':att=>reached(att,[candidate('guard.js',2),candidate('elsewhere.js',1,'other')],cites),...panel(confirm({file:'guard.js',line:2},{file:'app.js',line:2}))});
+    check('removed-file-reaches-a-hunter',prompts['hunt:1'].includes('allowOnly(q)')&&/"removedPaths":\["guard\.js"\]/.test(prompts['hunt:1'])&&/"removedPaths":\["guard\.js"\]/.test(prompts.recon));
+    check('finding-on-a-removed-file-is-verified',r.findings.verified===1&&r.ledger[0].file==='guard.js'&&r.citationsValidation.invalidCount===0,()=>JSON.stringify([r.findings,r.ledger,r.citationsValidation]));
+    check('candidate-without-a-location-is-listed',r.discardedCandidates.length===1&&r.discardedCandidates[0].file==='elsewhere.js'&&/neither the attested file list/.test(r.discardedCandidates[0].reason),()=>JSON.stringify(r.discardedCandidates));
+    const beyond=await scan(d,['--range','HEAD'],{range:'HEAD'},{'hunt:1':att=>reached(att,[candidate('guard.js',2)],cites),...panel(confirm({file:'guard.js',line:3},{file:'app.js',line:2}))});
+    check('citation-past-the-end-of-a-removed-file-rejected',beyond.r.findings.verified===0&&beyond.r.citationsValidation.invalidCount===1,()=>JSON.stringify(beyond.r.citationsValidation));
+    const own=await scan(d,['--range','HEAD'],{range:'HEAD'},{'hunt:1':att=>reached(att,[],[{file:'guard.js',line:1}])});
+    check('removed-file-is-no-receipt-for-its-unit',own.r.coverageLedger[0].status==='receipt-missing',()=>JSON.stringify(own.r.coverageLedger));
+  }finally{rm(d)}
+  const s=repo();try{
+    const many=dir=>Object.fromEntries(Array.from({length:30},(_,i)=>[`${dir}/f${i}.js`,'x\n']));
+    put(s,{...many('a'),...many('b'),'b/z.js':'y\n'});commit(s,'base');put(s,{'b/f1.js':'changed\n'});commit(s,'head');
+    const skipAll={recon:att=>({threat:'t',portfolios:[{name:'P',unitIds:[att.units[0].id],risk:'low',lens:'l'}],skipped:att.units.slice(1).map(u=>({unitId:u.id,reason:'generated'}))})};
+    const {att,prompts,r}=await scan(s,['--range','HEAD'],{range:'HEAD'},{...skipAll,'hunt:1':()=>({findings:[],reached:[],notReached:[],receipts:[]}),'hunt:2':()=>({findings:[],reached:[],notReached:[],receipts:[]})});
+    const holder=att.units.find(u=>u.paths.some(p=>p==='b'||p==='b/f1.js')).id;
+    check('skipped-unit-with-a-changed-file-gets-a-hunter',att.units.length>1&&prompts['hunt:2']?.includes('"path":"b/f1.js"')&&r.coverageLedger.find(u=>u.unitId===holder).status!=='skipped',()=>JSON.stringify([att.units,Object.keys(prompts),r.coverageLedger]));
+  }finally{rm(s)}
+}
+
 // Windows PowerShell 5.1 redirects to UTF-16.
 function baselineEncodingTests(){
   const out=temp();try{withRepo(d=>{
@@ -90,6 +142,6 @@ function baselineEncodingTests(){
   })}finally{rm(out)}
 }
 
-async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests()}
+async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests()}
 module.exports={evidenceTests};
 if(require.main===module)evidenceTests().then(()=>console.log('EVIDENCE TESTS PASSED')).catch(e=>{console.error(e.stack||e);process.exit(1)});
