@@ -495,13 +495,47 @@ function mechanicalUnits(manifest){
     cur.push(a);count+=a.files.length;
   }
   if(cur.length)groups.push(cur);
-  const units=groups.map((g,i)=>{
-    const files=g.flatMap(a=>a.files).sort((x,y)=>order.get(x)-order.get(y)),paths=g.map(a=>a.path).sort(cmp),roots=[...new Set(files.map(f=>f.split('/')[0]))].sort(cmp);
+  const unitOf=new Map(),units=groups.map((g,i)=>{
+    const id=`U${String(i+1).padStart(2,'0')}`,files=g.flatMap(a=>a.files).sort((x,y)=>order.get(x)-order.get(y)),paths=g.map(a=>a.path).sort(cmp),roots=[...new Set(files.map(f=>f.split('/')[0]))].sort(cmp);
     const raw=Buffer.concat(files.map(f=>Buffer.from(`${f}\0`,'utf8')));
-    return{id:`U${String(i+1).padStart(2,'0')}`,paths,roots,fileCount:files.length,membershipHash:hash(raw)};
+    for(const f of files)unitOf.set(f,id);
+    return{id,paths,roots,fileCount:files.length,membershipHash:hash(raw)};
   });
   const canon=Buffer.from(units.map(u=>`${u.id}\0${u.fileCount}\0${u.membershipHash}\0${u.paths.join('\0')}\0`).join(''),'utf8');
-  return{mechanicalUnitTarget:UNIT_TARGET,mechanicalUnitCap:UNIT_CAP,units,unitsHash:hash(canon)};
+  return{unitOf,mechanicalUnitTarget:UNIT_TARGET,mechanicalUnitCap:UNIT_CAP,units,unitsHash:hash(canon)};
+}
+// Claude Code's Grep runs ripgrep, which skips the files .gitignore, .ignore
+// and .rgignore name, tracked or not, and Grep leaves out version-control
+// folders. A repository can therefore hide attested source from every search
+// that starts at a directory. searchHidden lists those files per unit, so that
+// the workflow can have them opened by path.
+const SEARCH_IGNORE_FILES=['.gitignore','.ignore','.rgignore'],SEARCH_SKIPPED_DIRS=new Set(['.git','.svn','.hg','.bzr','.jj','.sl']),SEARCH_HIDDEN_CAP=64,IGNORE_FILE_CAP=1048576;
+// Git evaluates the patterns, but ripgrep reads some lines more widely: braces
+// are alternatives, any trailing whitespace is trimmed and a bracket
+// expression can match a slash. An ignore file with a line of that kind, or
+// one that is a link or too large, counts as hiding all files below it.
+const SIMPLE_CLASS=/\[(?:[a-z]-[a-z]|[A-Z]-[A-Z]|\d-\d|[\w.~#@$%+=,])+-?\]/g;
+const readsAsInGit=text=>text.split('\n').every(line=>{const s=line.replace(/\r$/,'').replace(/ +$/,'');return s.startsWith('#')||!/[[{]|[\s\x85]$/.test(s.replace(SIMPLE_CLASS,''))});
+function ignoreFileReadsAsInGit(rel){
+  const st=fs.lstatSync(path.join(cwd,...rel.split('/')),{throwIfNoEntry:false});if(!st||st.isDirectory())return true;
+  let fd=null;try{fd=openRepoFile(rel);const b=readBounded(fd,IGNORE_FILE_CAP);return b!==null&&readsAsInGit(b.toString('utf8'))}
+  catch(e){if(!openFailure(e))throw e;return false}
+  finally{if(fd!==null)fs.closeSync(fd)}
+}
+// readable maps each regular file that is not empty to whether it is text.
+function searchHidden(readable,unitOf,hasUntracked){
+  const dirsOf=p=>{const out=[''];for(let i=p.indexOf('/');i>=0;i=p.indexOf('/',i+1))out.push(p.slice(0,i));return out};
+  const matched=new Set(),hidingAll=new Set(),dirs=new Set();
+  for(const rule of ['--exclude-standard','--exclude-per-directory=.ignore','--exclude-per-directory=.rgignore'])for(const p of git(['ls-files','--cached',...(hasUntracked?['--others']:[]),'--ignored',rule,'-z']).stdout.toString('utf8').split('\0'))if(readable.has(p))matched.add(p);
+  for(const p of readable.keys())for(const d of dirsOf(p))dirs.add(d);
+  for(const d of dirs)if(SEARCH_IGNORE_FILES.some(n=>!ignoreFileReadsAsInGit(d?`${d}/${n}`:n)))hidingAll.add(d);
+  const local=readRegularFile(path.resolve(cwd,text(git(['rev-parse','--git-path','info/exclude']))));if(local.kind==='other'||(local.kind==='file'&&!readsAsInGit(local.text)))hidingAll.add('');
+  const rows=new Map();
+  for(const [p,isText] of readable){
+    if(!matched.has(p)&&!p.split('/').some(s=>SEARCH_SKIPPED_DIRS.has(s))&&!dirsOf(p).some(d=>hidingAll.has(d)))continue;
+    const id=unitOf.get(p);if(!rows.has(id))rows.set(id,{text:[],binary:[]});rows.get(id)[isText?'text':'binary'].push(p);
+  }
+  return[...rows].sort(([a],[b])=>cmp(a,b)).map(([unitId,r])=>({unitId,count:r.text.length+r.binary.length,textCount:r.text.length,files:[...r.text,...r.binary].slice(0,SEARCH_HIDDEN_CAP)}));
 }
 const partialClone=isPartialClone(),graftsPresent=hasGrafts(),alternatesPresent=hasAlternates();if(alternatesPresent)throw new Error('Git object alternates detected; external attestation refuses external object stores. Use a standalone fully hydrated clone');if(range&&graftsPresent)throw new Error('Git info/grafts detected; remove it before range attestation because it rewrites commit ancestry');if(range&&partialClone)throw new Error('partial clone detected; range attestation refuses commands that may demand-fetch missing objects. Use a fully hydrated clone');
 const revision=rev('HEAD'),trackedRaw=git(['ls-files','--cached','-z']).stdout,manifestRaw=git(['ls-files','--cached','--others',...untrackedFilter,'-z']).stdout,manifest=zlist(manifestRaw);
@@ -522,21 +556,22 @@ const ri=rangeInfo(range),changed=zlist(ri.changedRaw),runId=fingerprintRunId||c
 // DIRTY attestation still detects later edits. Bytes are read directly, never
 // through Git filters; links and submodules contribute only their kind.
 const lfsPointers=[],contentParts=[],trackedSymlinkSet=new Set(special.trackedSymlinks),submoduleSet=new Set(special.submodules),deletedSet=new Set(deletedTracked);let lfsPointerCount=0;
-function fileDigest(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,'r'),buf=Buffer.alloc(1<<20);let head=Buffer.alloc(0);try{for(let n;(n=fs.readSync(fd,buf,0,buf.length,null))>0;){if(head.length<160)head=Buffer.concat([head,buf.subarray(0,Math.min(n,160-head.length))]);h.update(buf.subarray(0,n))}}finally{fs.closeSync(fd)}return{digest:h.digest('hex'),head}}
+function fileDigest(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,'r'),buf=Buffer.alloc(1<<20);let head=Buffer.alloc(0),size=0,binary=false;try{for(let n;(n=fs.readSync(fd,buf,0,buf.length,null))>0;){size+=n;binary=binary||buf.subarray(0,n).includes(0);if(head.length<160)head=Buffer.concat([head,buf.subarray(0,Math.min(n,160-head.length))]);h.update(buf.subarray(0,n))}}finally{fs.closeSync(fd)}return{digest:h.digest('hex'),head,size,binary}}
+const readable=new Map();
 for(const rel of manifest){
   let kind='missing',digest='';
   if(submoduleSet.has(rel))kind='submodule';
   else if(!deletedSet.has(rel)&&safeRel(rel))try{
     const p=path.resolve(cwd,rel),st=fs.lstatSync(p);
     if(st.isSymbolicLink()){kind='symlink';digest=crypto.createHash('sha256').update(fs.readlinkSync(p)).digest('hex');if(!trackedSymlinkSet.has(rel)&&!unsafePaths.includes(rel))unsafePaths.push(rel)}
-    else if(st.isFile()){kind='file';const r=fileDigest(p);digest=r.digest;if(r.head.toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1\n')){lfsPointerCount++;if(lfsPointers.length<64)lfsPointers.push(rel)}}
+    else if(st.isFile()){kind='file';const r=fileDigest(p);digest=r.digest;if(r.size)readable.set(rel,!r.binary);if(r.head.toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1\n')){lfsPointerCount++;if(lfsPointers.length<64)lfsPointers.push(rel)}}
     else kind='other';
   }catch(e){if(!e||!['ENOENT','ENOTDIR'].includes(e.code))throw e}
   contentParts.push(Buffer.from(`${rel}\0${kind}\0${digest}\0`,'utf8'));
 }
 const contentHash=crypto.createHash('sha256').update(Buffer.concat(contentParts)).digest('hex');
 const rootCounts=Object.create(null);for(const p of manifest){const root=p.split('/')[0];rootCounts[root]=(rootCounts[root]||0)+1}
-const unitInfo=mechanicalUnits(manifest);
+const {unitOf,...unitInfo}=mechanicalUnits(manifest),searchHiddenRows=searchHidden(readable,unitOf,untracked.length>0);
 const ignoreCase=boolConfig('core.ignoreCase'),caseMap=new Map(),caseCollisions=[];let caseCollisionCount=0;if(ignoreCase)for(const p of manifest){const k=p.normalize('NFC').toLowerCase();if(caseMap.has(k)&&caseMap.get(k)!==p){caseCollisionCount++;if(caseCollisions.length<32)caseCollisions.push([caseMap.get(k),p])}else caseMap.set(k,p)}
 // Policy documents are repository-local files the operator names as security
 // context. They are hashed into the attestation, so their bytes are covered by
@@ -555,11 +590,11 @@ for(const p of policyDocArgs){
   policyDocEntries.push({path:p,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
 }
 if(new Set(policyDocEntries.map(d=>policyFold(d.path))).size!==policyDocEntries.length)throw new Error('--policy-doc names the same document twice');
-const out={version:5,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:isShallow(),partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
+const out={version:6,runId,repoRoot,revision,dirty,worktreeState,...filters,manifestHash:hash(manifestRaw),contentHash,totalFiles:manifest.length,rootCounts,...unitInfo,policyDocs:policyDocEntries,trackedSymlinks:special.trackedSymlinks,submodules:special.submodules,deletedTracked,sparse:boolConfig('core.sparseCheckout'),shallow:isShallow(),partialClone,graftsPresent,alternatesPresent,ignoreCase,caseCollisionCount,caseCollisions,lfsPointers,lfsPointerCount,lfsPointersTruncated:lfsPointerCount>lfsPointers.length,searchHidden:searchHiddenRows,unsupportedPaths:unsafePaths,outputPathSafe:isOutputSafe(runId,new Set(zlist(trackedRaw)),ignoreCase),range:ri.range,rangeBase:ri.rangeBase,rangeHead:ri.rangeHead,changedFiles:changed.slice(0,256),changedFilesTruncated:changed.length>256,changedFilesHash:hash(ri.changedRaw),changedFilesCount:changed.length,rangeFiles:ri.rangeFiles,rangeFilesTruncated:ri.rangeFilesTruncated,rangeEvidenceTruncated:ri.rangeEvidenceTruncated,helperPath:helperPath.replace(/\\/g,'/'),nodePath:nodePath.replace(/\\/g,'/')};
 // Every field that describes repository state. stateHash summarizes them so
 // the workflow can compare a short --fingerprint line instead of the whole
 // attestation.
-const STATE_FIELDS=['version','repoRoot','revision','dirty','worktreeState','customFiltersCount','customFiltersHash','customFilterDrivers','manifestHash','contentHash','totalFiles','rootCounts','mechanicalUnitTarget','mechanicalUnitCap','units','unitsHash','policyDocs','trackedSymlinks','submodules','deletedTracked','sparse','shallow','partialClone','graftsPresent','alternatesPresent','ignoreCase','caseCollisionCount','caseCollisions','lfsPointers','lfsPointerCount','lfsPointersTruncated','unsupportedPaths','range','rangeBase','rangeHead','changedFiles','changedFilesTruncated','changedFilesHash','changedFilesCount','rangeFiles','rangeFilesTruncated','rangeEvidenceTruncated'];
+const STATE_FIELDS=['version','repoRoot','revision','dirty','worktreeState','customFiltersCount','customFiltersHash','customFilterDrivers','manifestHash','contentHash','totalFiles','rootCounts','mechanicalUnitTarget','mechanicalUnitCap','units','unitsHash','policyDocs','trackedSymlinks','submodules','deletedTracked','sparse','shallow','partialClone','graftsPresent','alternatesPresent','ignoreCase','caseCollisionCount','caseCollisions','lfsPointers','lfsPointerCount','lfsPointersTruncated','searchHidden','unsupportedPaths','range','rangeBase','rangeHead','changedFiles','changedFilesTruncated','changedFilesHash','changedFilesCount','rangeFiles','rangeFilesTruncated','rangeEvidenceTruncated'];
 // Keys are sorted at every level so the workflow, which recomputes this hash
 // over the attestation it was handed, does not depend on key order surviving
 // the trip through the model that passes it along.
@@ -569,7 +604,7 @@ out.stateHash=crypto.createHash('sha256').update(JSON.stringify(STATE_FIELDS.map
 // helper's own repository-boundary check from the repository root, which the
 // workflow cannot repeat, so the workflow requires them to equal the attested
 // helperPath and nodePath.
-if(fingerprintRunId){emit({version:5,runId,repoRoot,revision,worktreeState,manifestHash:out.manifestHash,contentHash,stateHash:out.stateHash,outputPathSafe:out.outputPathSafe,helperPath:out.helperPath,nodePath:out.nodePath,policyDocCount:policyDocEntries.length});process.exit(0)}
+if(fingerprintRunId){emit({version:6,runId,repoRoot,revision,worktreeState,manifestHash:out.manifestHash,contentHash,stateHash:out.stateHash,outputPathSafe:out.outputPathSafe,helperPath:out.helperPath,nodePath:out.nodePath,policyDocCount:policyDocEntries.length});process.exit(0)}
 // --emit-run writes a private run directory outside the repository holding
 // the attestation and a generated workflow script with the attestation
 // embedded verbatim. The session then calls the Workflow tool with that

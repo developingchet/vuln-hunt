@@ -129,6 +129,49 @@ async function removedFileTests(){
   }finally{rm(s)}
 }
 
+// The files a directory search cannot see, as Claude Code's Grep behaves.
+function searchHiddenTests(){
+  const hidden=(files,...args)=>withRepo(d=>{put(d,files);commit(d,'one');const rows=attest(d,...args).searchHidden;return rows.flatMap(r=>r.files).sort().join()});
+  const tree={'app.js':'a\n','src/one.js':'b\n','src/two.py':'c\n','lib/three.js':'d\n'};
+  check('no-ignore-file-hides-nothing',hidden(tree)==='');
+  check('tracked-files-under-ignore-rules-listed',hidden({...tree,'.gitignore':'lib/\n','.ignore':'*.py\n','src/.rgignore':'/one.js\n'})==='lib/three.js,src/one.js,src/two.py');
+  check('file-under-an-ignored-directory-stays-listed-despite-negation',hidden({...tree,'.ignore':'lib/\n!lib/three.js\n'})==='lib/three.js');
+  check('ordinary-ignore-patterns-list-only-their-matches',hidden({...tree,'.gitignore':'# build {output}\n[Bb]in/\n*.py[cod]\n*.[0-9]\r\n._[a-z_-]\nlib/  \n'})==='lib/three.js');
+  // ripgrep reads these lines more widely than Git does.
+  const below='src/.ignore,src/one.js,src/two.py';
+  for(const [name,line] of [['braces','*.{js,py}'],['trailing-tab','one.js\t'],['negated-class','x[!y]z'],['wide-range','a[+-9]b'],['class-escape','a[\\]]b']])check(`ignore-pattern-ripgrep-reads-differently-hides-its-directory-${name}`,hidden({...tree,'src/.ignore':`${line}\n`})===below);
+  check('version-control-folders-listed',hidden({...tree,'.svn/x.js':'x\n','src/.hg/y.js':'y\n'})==='.svn/x.js,src/.hg/y.js');
+  withRepo(d=>{
+    put(d,{...tree,'.gitignore':'out/\n','out/.gitkeep':'','out/logo.png':'\x89PNG\0','out/run.js':'r\n'});commit(d,'one');
+    const rows=attest(d).searchHidden;
+    check('empty-and-binary-hidden-files-need-no-receipt',rows.length===1&&rows[0].count===2&&rows[0].textCount===1&&rows[0].files.join()==='out/run.js,out/logo.png',()=>JSON.stringify(rows));
+    // A link is followed by ripgrep and refused by Git. Without symlink support
+    // the checkout holds an ordinary file.
+    if(process.platform==='win32'){console.log('linked-ignore-file-hides-its-directory: SKIP');return}
+    fs.symlinkSync('../app.js',path.join(d,'src','.ignore'));git(d,'add','-A');git(d,'commit','-qm','link');
+    check('linked-ignore-file-hides-its-directory',attest(d).searchHidden.flatMap(r=>r.files).filter(f=>f.startsWith('src/')).join()==='src/one.js,src/two.py');
+  });
+  withRepo(d=>{
+    put(d,tree);put(d,Object.fromEntries(Array.from({length:70},(_,i)=>[`gen/f${i}.js`,'x\n'])));put(d,{'.ignore':'gen/\n'});commit(d,'one');
+    const before=attest(d),count=before.searchHidden.reduce((n,r)=>n+r.count,0);fs.writeFileSync(path.join(d,'.git','info','exclude'),'app.js\n');const after=attest(d);
+    check('hidden-files-counted-per-unit',count===70&&before.searchHidden.every(r=>r.files.length===Math.min(64,r.count)&&before.units.some(u=>u.id===r.unitId)),()=>JSON.stringify(before.searchHidden));
+    check('hidden-files-bound-into-the-state-hash',after.worktreeState==='CLEAN'&&after.manifestHash===before.manifestHash&&after.stateHash!==before.stateHash&&after.searchHidden.some(r=>r.files.includes('app.js')));
+  });
+}
+async function searchGapTests(){
+  const d=repo();try{
+    put(d,{'app.js':'a\nb\n','core/auth.js':'x\ny\n','.ignore':'core/\n'});commit(d,'one');
+    const run=(cites,replies={},options={})=>scan(d,[],options,{'hunt:1':att=>reached(att,[candidate('app.js',1)],cites),...panel(()=>null),...replies});
+    const seen=await run([{file:'app.js',line:1}]),unit=seen.r.coverageLedger[0];
+    check('unit-with-an-unopened-hidden-file-is-not-reviewed',unit.status==='receipt-thin'&&/receipts cite 0 of the 1 file/.test(unit.reason)&&unit.searchHiddenCount===1,()=>JSON.stringify(unit));
+    check('hidden-files-named-to-every-research-stage',['recon','hunt:1','panel:C0001:REACHABILITY'].every(k=>/SEARCH GAPS: [^<]*<untrusted_json>[^<]*core\/auth\.js/.test(seen.prompts[k]))&&/receiptsNeeded":1/.test(seen.prompts['hunt:1']),()=>seen.prompts['hunt:1']);
+    const opened=await run([{file:'core/auth.js',line:2}]);
+    check('unit-with-its-hidden-file-cited-is-reviewed',opened.r.coverageLedger[0].status==='deep-reviewed',()=>JSON.stringify(opened.r.coverageLedger));
+    const salvaged=await run([{file:'app.js',line:1}],{salvage:att=>reached(att,[],[{file:'core/auth.js',line:1}])},{salvage:true});
+    check('salvage-opens-hidden-files',salvaged.r.coverageLedger[0].status==='gap-reviewed'&&/FILES THAT SEARCHES MISS/.test(salvaged.prompts.salvage),()=>JSON.stringify(salvaged.r.coverageLedger));
+  }finally{rm(d)}
+}
+
 // Windows PowerShell 5.1 redirects to UTF-16.
 function baselineEncodingTests(){
   const out=temp();try{withRepo(d=>{
@@ -142,6 +185,6 @@ function baselineEncodingTests(){
   })}finally{rm(out)}
 }
 
-async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests()}
+async function evidenceTests(){rangeEvidenceTests();missingParentTests();submoduleTests();baselineEncodingTests();await removedFileTests();searchHiddenTests();await searchGapTests()}
 module.exports={evidenceTests};
 if(require.main===module)evidenceTests().then(()=>console.log('EVIDENCE TESTS PASSED')).catch(e=>{console.error(e.stack||e);process.exit(1)});
