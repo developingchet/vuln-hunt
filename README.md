@@ -1,4 +1,6 @@
-<p align="center"><img src=".claude-plugin/icon.png" alt="vuln-hunt" width="160"></p>
+<p align="center">
+  <img src=".github/logo.webp" width="176" alt="A copper beetle under an inspection lens">
+</p>
 
 # vuln-hunt
 
