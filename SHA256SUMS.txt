@@ -19,6 +19,7 @@ dc765a3cc24c064a026910c7c0ec6713fae5b3951e197100101acd10a6b08593  ./README.md
 db25d5db65c4e11cb3c97e70b7a91a21cbd707ed56a3127596978b1143b5cbde  ./agents/vuln-hunt-mechanic.md
 186155b2e14d6c4cd47a85a039a383d8881b8b96e6a25f1c0b62f43657fe113a  ./agents/vuln-hunt-reporter.md
 d4e16ebe1792f1f22e1f7dc4d5fe0cdf84f221c03338140025968a59a67221f2  ./agents/vuln-hunt-researcher.md
+c26c5bbf34806b3dffab4e599935fc5a04174c87d7f9b3a663ac7b882f5a12c5  ./context7.json
 ee39606caa6f6f62930de7f17292cde5a468a7e8f15e86dbdc8f7b1950385ba7  ./demos/README.md
 6677d727fa48f1c3012836ff6bc04d5905c933cb326cb9867658bb94dbd5df1e  ./demos/scan-to-report.gif
 606a320a15870bca3f18f05f2a4dc0e1005de1a8f4b3c721c142c88152710442  ./demos/scenarios/01-scan-to-report.md
